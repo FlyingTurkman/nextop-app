@@ -1,0 +1,46 @@
+import { defineConfig } from "nextop-app/config"
+import { commands } from "./electron/commands"
+
+// Everything about the desktop app lives here. The Electron layer (window, preload, the Next
+// server process, security) is part of the framework — see https://nextopapp.vercel.app
+export default defineConfig({
+    appName: "NextOP App",
+    icon: "electron/assets/favicon.ico",
+
+    window: {
+        width: 1200,
+        height: 800,
+        minWidth: 640,
+        minHeight: 480,
+        backgroundColor: "#0a0a0a",
+        // frame: false,       // frameless window — pair with <TitleBar /> from "nextop-app/title-bar"
+        rememberState: true,   // restore last position/size
+    },
+
+    // Shown while the Next server starts (production only by default).
+    splash: true,
+
+    // Custom URL scheme(s) for deep links, read with useDeepLink():
+    // protocols: ["myapp"],
+
+    security: {
+        // useFs — 'all' | 'allowed' | 'none'. Roots: absolute paths or Electron path names.
+        fs: { mode: "allowed", allowedRoots: ["userData"] },
+        // useShell — disabled by default. e.g. { mode: "allowed", allowedCommands: ["git"] }
+        shell: { mode: "none" },
+        // Which window may use which API group. Internal windows (Link target="_blank") get
+        // UI-level APIs only unless you grant more here.
+        capabilities: {
+            main: "*",
+            internal: ["window", "clipboard", "notification", "dialog", "external"],
+        },
+        // Chromium permissions (camera, microphone, geolocation, …) — denied unless listed.
+        permissions: ["clipboard-sanitized-write", "fullscreen"],
+    },
+
+    // Typed commands, callable from the renderer and from Server Actions.
+    commands,
+
+    // Auto-update (npm i electron-updater + a "publish" target in package.json "build"):
+    // autoUpdate: { checkOnStartup: true },
+})

@@ -1,6 +1,6 @@
 {
   "name": "nextop-app",
-  "version": "1.2.0",
+  "version": "2.0.0-canary.0",
   "description": "The fullstack React framework for the desktop â€” a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
   "keywords": [
     "nextjs",
@@ -41,21 +41,55 @@
       "import": "./dist/main/index.js",
       "require": "./dist/main/index.js"
     },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.js",
+      "require": "./dist/runtime/index.js"
+    },
+    "./config": {
+      "types": "./dist/config/index.d.ts",
+      "import": "./dist/config/index.js",
+      "require": "./dist/config/index.js"
+    },
+    "./commands": {
+      "types": "./dist/commands/index.d.ts",
+      "import": "./dist/commands/index.js",
+      "require": "./dist/commands/index.js"
+    },
+    "./commands/client": {
+      "types": "./dist/commands/client.d.ts",
+      "import": "./dist/commands/client.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
     "./link": {
       "types": "./dist/link/index.d.ts",
       "import": "./dist/link/index.js"
     },
+    "./title-bar": {
+      "types": "./dist/title-bar/index.d.ts",
+      "import": "./dist/title-bar/index.js"
+    },
     "./virtual-list": {
       "types": "./dist/virtual-list/index.d.ts",
       "import": "./dist/virtual-list/index.js"
-    }
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    },
+    "./preload": "./dist/preload/index.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "scripts/build.mjs"
   ],
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test",
     "prepublishOnly": "npm run build && npm test"

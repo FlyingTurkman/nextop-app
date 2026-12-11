@@ -9,7 +9,32 @@ source material for the project's documentation.
 React ecosystem. Goal: combine the Next.js development experience with Electron's native
 capabilities to make desktop app development easy.
 
-Both packages are at `1.2.0` (see `CHANGELOG.md`).
+Both packages are at `2.0.0-canary.0` on branch `v2.0.0-canary` (npm `next` tag); `1.2.0` is the
+stable release on `main` (see `CHANGELOG.md`, `MIGRATION.md`).
+
+## 2.0 Architecture (canary)
+
+- **Config-driven:** the app's `electron/main.ts` is just `createApp(config)` (`nextop-app/runtime`);
+  everything lives in `nextop.config.ts` (`defineConfig` from `nextop-app/config`).
+- **Next server in a `utilityProcess`** (`src/runtime/serverProcess.ts`), not the main process. It binds
+  `127.0.0.1`, guards Host + `x-nextop-token` (`src/runtime/requestGuard.ts`, pure) and is restarted
+  on crash (max 3 per 60s, same port, windows reloaded).
+- **Built-in preload** (`src/preload/index.ts`, compiled to CommonJS by `tsconfig.preload.json`,
+  because sandboxed preloads can't be ESM). New framework channels go into its allowlists.
+- **Capabilities** (`src/main/capabilities.ts`, pure): each IPC channel maps to a capability
+  (`capabilityForChannel`); windows have roles `main` / `internal`; custom `ns:action` capabilities.
+- **Typed commands** (`src/commands`): `defineCommand` + Standard Schema validation, `runCommand`
+  (own-property lookup, caller/capability checks), client proxy (`commands/client`), streaming via
+  `ctx.emit` → `nextop:command-event`.
+- **Server bridge** (`src/server`): Server Actions / route handlers call main over
+  `process.parentPort` RPC (`desktop.*`, `createServerCommandClient`, `openDatabase` → `node:sqlite`).
+- **Runtime extras** (`src/runtime`): single instance, deep links, window state, splash,
+  electron-updater (optional dep), plugins (`definePlugin`), web permissions denied by default.
+- **Tooling:** `nextop dev` (watch + restart), `start`, `build` (electron-builder ^26 with
+  `electronFuses`, size report), `doctor`, `add`. `scripts/build.mjs` builds lib + preload.
+- **E2E:** `e2e/run.mjs` packs the lib, scaffolds the template into a temp dir and runs
+  `e2e/checks.mjs` (21 CDP checks, Node built-ins only). CI runs it on Windows and Linux.
+- Deferred: `output: 'standalone'` + `asar: true` (and asar-only fuses), changesets, macOS e2e.
 
 ## Monorepo Layout
 
@@ -54,7 +79,8 @@ Renderer ↔ main communication:
 - `packages/nextop-app/src/link/index.tsx` — `<Link>` component that opens external / internal windows.
 - `packages/nextop-app/bin/cli.js` — `nextop dev` / `nextop build`.
 - `packages/nextop-app/test/*.test.mjs` — `node:test` unit tests against `dist/` (run `npm run build` first).
-- `templates/default/electron/{main,preload,startNext}.ts` — the template's Electron entry layer.
+- `templates/default/{nextop.config.ts,electron/main.ts,electron/commands.ts,app/demo}` — the 2.0 template
+  (1.x had `electron/{preload,startNext}.ts`; removed — the library ships both now).
 
 ## Commands
 

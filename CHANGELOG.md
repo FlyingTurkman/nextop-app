@@ -1,5 +1,65 @@
 # Changelog
 
+## 2.0.0-canary.0 — `nextop-app` / `create-nextop-app` (npm tag `next`)
+
+NextOP takes over the Electron layer. Apps describe themselves in `nextop.config.ts`, and the
+framework ships the main process, the preload and the Next server process. See
+[MIGRATION.md](MIGRATION.md). The 1.x API (`registerNextOP`) keeps working.
+
+### Architecture
+- **`nextop.config.ts` + `createApp(config)`** (`nextop-app/config`, `nextop-app/runtime`). The
+  window, preload, server process and security settings are configured, not copied into each project.
+- **Next.js runs in an Electron utility process**, not in the main process. Slow renders can't
+  freeze the UI shell, and a crashed server is restarted (3× per minute) and windows reload.
+  Server logs are prefixed `[next]` in the same terminal.
+- **Built-in preload** (`nextop-app/preload`, CommonJS, sandbox-compatible).
+
+### Typed native API
+- **`defineCommand`** (`nextop-app/commands`): main-process commands with Standard Schema input
+  validation (zod / valibot / arktype…), caller restrictions, custom capabilities and progress events
+  (`ctx.emit`).
+- **`createCommandClient<typeof commands>()`** (`nextop-app/commands/client`): end-to-end typed
+  renderer client with `.stream()`. No code generation.
+- **`nextop-app/server`**: Server Actions and Route Handlers reach the main process through the
+  utility-process port: `desktop.app/clipboard/notification/dialog/shell/window`,
+  `createServerCommandClient`, `parseInput`, and `openDatabase()` (built-in `node:sqlite`, no native
+  rebuild).
+
+### Security
+- **Capabilities per window role** (`security.capabilities`): every IPC channel belongs to an API
+  group. Internal windows get UI-level APIs only by default.
+- **Web permissions denied by default** (`setPermissionRequestHandler` / `setPermissionCheckHandler`),
+  configurable with `security.permissions`. This also applies to `registerNextOP`.
+- **Electron Fuses** in the template (`RunAsNode`, `NODE_OPTIONS` and inspector arguments off,
+  cookie encryption on). Requires electron-builder 26.
+- `SECURITY.md` with a private reporting process.
+
+### Desktop features
+- Single-instance lock, deep links (`protocols` + `useDeepLink`), remembered window state, splash
+  window, auto-update via electron-updater (`autoUpdate` + `useUpdater`).
+- `<TitleBar>` for frameless windows (`nextop-app/title-bar`).
+- Plugins: `definePlugin({ name, commands, requires, setup })`, `nextop add <package>`.
+
+### CLI
+- `nextop dev` restarts Electron when `electron/` or `nextop.config.ts` change (`--no-watch` to
+  disable).
+- `nextop start`: production mode locally, without packaging.
+- `nextop doctor`: checks the environment and project.
+- `nextop build [--win|--mac|--linux|…]` passes arguments to electron-builder and prints a size report.
+- `cpx` is no longer needed.
+
+### Quality
+- `nextop-app/testing`: `installMockDesktop()` for testing components without Electron.
+- End-to-end test (`e2e/run.mjs`): scaffolds the template, starts the real app and checks 21
+  behaviours over the DevTools protocol (commands, Server Action bridge, capabilities, token,
+  navigation guards, permissions, …). It runs in CI on Windows and Linux. Unit tests run on Windows,
+  macOS and Linux.
+- Template: release workflow for Windows/macOS/Linux with signing and notarization secrets.
+
+### Not yet
+- `output: 'standalone'` + `asar: true` (and the asar-only fuses). The packaged app stays unpacked.
+  See MIGRATION.md.
+
 ## 1.2.0 — `nextop-app` / `create-nextop-app`
 
 Security release. Upgrading is strongly recommended. Existing apps keep working, but they only get

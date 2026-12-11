@@ -9,12 +9,19 @@ import fs from "fs/promises"
 import path from "path"
 import { createJsonStore } from "./jsonStore.js"
 import {
+    capabilityForChannel, isCapabilityAllowed, DEFAULT_WEB_PERMISSIONS,
+    type Capability, type CapabilityConfig, type WindowRole,
+} from "./capabilities.js"
+import { runCommand, type CommandRegistry } from "../commands/index.js"
+import {
     DEFAULT_EXTERNAL_PROTOCOLS, hydrateMenuTemplate, isAllowedExternalUrl, isAppUrl,
     isLoopbackHttpUrl, pickRendererWindowOptions, resolveFsPath, resolveInternalWindowUrl, toOrigin,
     type FsAccessMode,
 } from "./security.js"
 
 export type { FsAccessMode } from "./security.js"
+export type { Capability, BuiltinCapability, CapabilityConfig, WindowRole } from "./capabilities.js"
+export { BUILTIN_CAPABILITIES, DEFAULT_CAPABILITIES, DEFAULT_INTERNAL_CAPABILITIES } from "./capabilities.js"
 
 
 /**
@@ -67,6 +74,36 @@ export type NextOPOptions = {
     externalProtocols?: string[]
     shell?: ShellOptions
     fs?: FsOptions
+    /**
+     * Which window role may use which API group. Omit to allow everything (1.x behaviour).
+     * Roles missing from the object fall back to: main → '*', internal → window, clipboard,
+     * notification, dialog, external.
+     */
+    capabilities?: CapabilityConfig
+    /**
+     * Web permissions (Chromium permission requests: 'media', 'geolocation', 'notifications', …)
+     * granted to the app origin. Everything else is denied.
+     * Default: ['clipboard-sanitized-write', 'fullscreen'].
+     */
+    permissions?: string[]
+    /** Commands callable through `nextop:command` (see defineCommand). */
+    commands?: CommandRegistry
+    /** Role of a webContents. Default: the main window's webContents is 'main', everything else 'internal'. */
+    getWindowRole?: (contents: WebContents) => WindowRole
+    /** Registers extra channels through the same origin + capability checks (used by the runtime and plugins). */
+    extend?: (api: NextOPExtensionApi) => void
+}
+
+/** Channel registration helpers handed to `extend`. */
+export type NextOPExtensionApi = {
+    handle: (channel: string, listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown) => void
+    on: (channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void) => void
+    isTrustedUrl: (url: string) => boolean
+    roleOf: (contents: WebContents) => WindowRole
+    isAllowed: (role: WindowRole, capability: Capability) => boolean
+    /** Runs on dispose (re-registration or shutdown). */
+    onDispose: (dispose: () => void) => void
+    openExternal: (url: unknown) => void
 }
 
 /** Handle returned by registerNextOP. */
@@ -161,10 +198,20 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
     // Every channel checks that the message comes from a frame on the app's origin. A page that
     // somehow ends up in a window (or an iframe) can't drive NextOP's native APIs.
 
+    const capabilityConfig: CapabilityConfig | null = options.capabilities ?? null
+    const roleOf = options.getWindowRole ?? ((contents: WebContents): WindowRole =>
+        mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents ? 'main' : 'internal')
+    const isAllowed = (role: WindowRole, capability: Capability) => isCapabilityAllowed(capabilityConfig, role, capability)
+
     const assertTrustedSender = (event: IpcMainEvent | IpcMainInvokeEvent, channel: string) => {
         const url = event.senderFrame?.url ?? ''
         if (!isTrustedUrl(url)) {
             throw new Error(`NextOP: Rejected "${channel}" from untrusted origin "${toOrigin(url) ?? url}".`)
+        }
+        const capability = capabilityForChannel(channel)
+        const role = roleOf(event.sender)
+        if (capability && !isAllowed(role, capability)) {
+            throw new Error(`NextOP: Rejected "${channel}" — the ${role} window lacks the "${capability}" capability.`)
         }
     }
 
@@ -201,6 +248,23 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
 
     if (mainWindow) attachNavigationGuards(mainWindow.webContents)
     onApp('web-contents-created', (_event: unknown, contents: WebContents) => attachNavigationGuards(contents))
+
+
+    // ── Web permissions (camera, microphone, geolocation, …) ───────────────────────────────────
+    // Deny by default; grant only the configured permissions, and only to the app origin.
+
+    const webPermissions = options.permissions ?? DEFAULT_WEB_PERMISSIONS
+    const permissionSession: Session = mainWindow?.webContents.session ?? electronSession.defaultSession
+    permissionSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+        const origin = details?.requestingUrl ?? contents.getURL()
+        callback(webPermissions.includes(permission) && isTrustedUrl(origin))
+    })
+    permissionSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
+        webPermissions.includes(permission) && isTrustedUrl(requestingOrigin))
+    disposers.push(() => {
+        permissionSession.setPermissionRequestHandler(null)
+        permissionSession.setPermissionCheckHandler(null)
+    })
 
 
     // ── Local server token ─────────────────────────────────────────────────────────────────────
@@ -583,6 +647,37 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
     disposers.push(() => {
         for (const accelerator of shortcutSubscribers.keys()) globalShortcut.unregister(accelerator)
         shortcutSubscribers.clear()
+    })
+
+
+    // ── Commands (defineCommand) ───────────────────────────────────────────────────────────────
+
+    const commands = options.commands ?? {}
+
+    handle('nextop:command', (event, name: unknown, input: unknown, callId: unknown) => {
+        const role = roleOf(event.sender)
+        const sender = event.sender
+        return runCommand(commands, name, input, {
+            caller: role,
+            window: BrowserWindow.fromWebContents(sender),
+            isAllowed: (capability) => isAllowed(role, capability),
+            emit: (payload) => {
+                if (typeof callId === 'string' && isLive(sender)) sender.send('nextop:command-event', callId, payload)
+            },
+        })
+    })
+
+
+    // ── Extensions (runtime features, plugins) ─────────────────────────────────────────────────
+
+    options.extend?.({
+        handle,
+        on,
+        isTrustedUrl,
+        roleOf,
+        isAllowed,
+        onDispose: (dispose) => { disposers.push(dispose) },
+        openExternal: openExternalSafely,
     })
 
 

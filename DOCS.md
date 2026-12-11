@@ -8,8 +8,152 @@ CLI, every hook/component, the security model, and the IPC surface) lives here.
 
 - **Repository:** https://github.com/FlyingTurkman/nextop-app
 - **Packages:** `create-nextop-app` (scaffolder), `nextop-app` (runtime library + `nextop` CLI)
-- **Status:** early / experimental — `1.0.0` line, API may still change.
+- **Status:** `1.2.x` stable line · `2.0.0-canary` on the npm `next` tag (this chapter 0).
 - **Platform focus:** Windows (PowerShell). macOS/Linux work but are less validated.
+
+---
+
+## 0. NextOP 2.0 (canary)
+
+2.0 adds a framework-owned Electron layer on top of everything below. Chapters 1–13 still apply.
+The 1.x setup (`registerNextOP`, §6) remains supported for custom main processes. Upgrade guide:
+[MIGRATION.md](MIGRATION.md).
+
+### 0.1 Project layout
+
+```
+nextop.config.ts        ← the app's description (window, security, commands, plugins, …)
+electron/main.ts        ← createApp(config) — nothing else
+electron/commands.ts    ← your typed native commands (optional)
+electron/assets/        ← icons
+app/                    ← Next.js App Router
+```
+
+### 0.2 `nextop.config.ts` reference (`nextop-app/config`)
+
+| Key | Type | Default | |
+|---|---|---|---|
+| `appName` | `string` | Electron app name | Splash text, default window title. |
+| `icon` | `string` | — | Path relative to the project root. |
+| `window` | `{ width, height, minWidth, minHeight, title, backgroundColor, frame, titleBarStyle, autoHideMenuBar, rememberState }` | 1200×800, `rememberState: true` | Main window. |
+| `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. |
+| `singleInstance` | `boolean` | `true` | A second launch focuses the running app (and forwards deep links). |
+| `protocols` | `string[]` | `[]` | Deep-link schemes → `useDeepLink`. |
+| `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. |
+| `security.shell` | `{ mode, allowedCommands, requireConsent }` | `none` | As in §10. |
+| `security.capabilities` | `{ main?, internal? }` | `main: '*'`, `internal: [window, clipboard, notification, dialog, external]` | API groups per window role (§0.5). |
+| `security.permissions` | `string[]` | `['clipboard-sanitized-write', 'fullscreen']` | Chromium permissions granted to the app origin; everything else denied. |
+| `security.externalProtocols` | `string[]` | `['https:', 'http:', 'mailto:']` | |
+| `commands` | `CommandRegistry` | `{}` | §0.3. |
+| `plugins` | `NextOPPlugin[]` | `[]` | §0.7. |
+| `autoUpdate` | `boolean \| { checkOnStartup, autoDownload, channel }` | off | Needs `electron-updater` + a `publish` target. Packaged builds only. |
+| `next` | `{ preferredPort, restartOnCrash }` | `3000`, `true` | |
+| `onReady` | `(ctx) => void` | — | `ctx: { config, appOrigin, mainWindow, dev, openWindow(path, opts), extendIpc(fn) }`. |
+
+### 0.3 Commands (`nextop-app/commands`)
+
+```ts
+defineCommand({
+  input?: StandardSchema,              // zod ≥3.24, valibot, arktype, … — validated in main
+  capability?: 'notes:write',          // extra capability required (in addition to 'commands')
+  callers?: ['main', 'internal', 'server'],
+  run: (input, ctx: CommandContext<Event>) => Result,   // ctx: { caller, window, emit(event) }
+})
+```
+
+Errors: unknown command, wrong caller, missing capability and invalid input all reject with a
+`CommandError` message. The client gets it as a rejected promise.
+
+**Renderer:** `createCommandClient<typeof commands>()` from `nextop-app/commands/client`.
+`api.name(input)` returns a `Promise<Result>`; `api.name.stream(input, onEvent)` also delivers every
+`ctx.emit`. `hasDesktopCommands()` is false on the web.
+
+**Server:** `createServerCommandClient<typeof commands>()` from `nextop-app/server` (caller
+`'server'`, no streaming).
+
+### 0.4 Server-side native access (`nextop-app/server`)
+
+The Next server runs in an Electron **utility process**. Node APIs work directly. Electron APIs go
+through the main process:
+
+| API | |
+|---|---|
+| `isNextOPServer()` | true inside the NextOP server process (false in plain `next dev`/web). |
+| `desktop.app.getVersion()`, `desktop.app.getPath(name)` | |
+| `desktop.clipboard.readText()` / `.writeText(text)` | |
+| `desktop.notification.show({ title, body })` | |
+| `desktop.dialog.showOpenDialog / showSaveDialog / showMessageBox` | Parented to the main window. |
+| `desktop.shell.openExternal(url)` | Subject to `externalProtocols`. |
+| `desktop.window.focusMain()` | |
+| `openDatabase(fileName = 'app.db')` | `node:sqlite` `DatabaseSync` in `userData` (no native module). Node prints an "experimental" warning once. |
+| `parseInput(schema, value)` | Standard Schema validation for Server Action input. |
+
+Server Actions are HTTP endpoints. They are protected by the per-launch token (§0.6), but they
+don't know which window called them, so window capabilities don't apply to them. Put
+window-sensitive logic in commands.
+
+### 0.5 Capabilities
+
+Every IPC channel belongs to a group: `fs`, `shell`, `clipboard`, `notification`, `dialog`,
+`window`, `menu`, `tray`, `shortcut`, `store`, `secure-store`, `external`, `internal-window`,
+`commands`, `updater`, `deep-link`. Window roles: `main` (the main window) and `internal` (windows
+opened by `<Link target="_blank">` / `ctx.openWindow`). A message from a role without the group is
+rejected in the main process. Custom capabilities (`'notes:write'`) gate commands that declare them.
+
+### 0.6 Runtime behaviour
+
+- **Boot:** single-instance lock → deep-link registration → splash → hidden main window (state
+  restored if visible on a current display) → Next server in a utility process → `registerNextOP`
+  → load → show.
+- **Server process:** binds `127.0.0.1`. It requires the `x-nextop-token` header (added by the app's
+  session) and a loopback `Host`, otherwise 403. WebSocket upgrades (dev HMR) get the Host check. If
+  it exits, it is restarted on the same port when possible and every window reloads. After 3
+  crashes in a minute the app shows an error and quits.
+- **Logs:** main-process lines are prefixed `[nextop]`, server lines `[next]`.
+
+### 0.7 Plugins
+
+```ts
+definePlugin({
+  name: 'my-plugin',
+  commands: { 'my-plugin:do': defineCommand({ capability: 'my-plugin:do', run: () => … }) },
+  requires: { main: ['my-plugin:do'] },   // warned at startup if the app didn't grant it
+  setup: async (ctx) => { … },            // after the main window loaded
+})
+```
+
+Plugin command names share one namespace with the app's commands (duplicates throw at startup).
+React hooks for a plugin ship in the plugin's own package (typically wrapping
+`createCommandClient<typeof plugin.commands>()`).
+
+### 0.8 New hooks & components
+
+- `useDeepLink(cb)`: every deep-link URL once, including the launch URL.
+- `useUpdater()`: `{ status, version, percent, error, check(), install() }`.
+- `<TitleBar title hideControls height>` (`nextop-app/title-bar`): drag region + window buttons.
+
+### 0.9 CLI additions
+
+| Command | |
+|---|---|
+| `nextop dev [--no-watch]` | Next HMR, and Electron recompiles/restarts when `electron/` or `nextop.config.ts` change. |
+| `nextop start` | `next build` + run in production mode without packaging. |
+| `nextop build [args]` | Arguments go to electron-builder (`--win --mac --linux`, `--dir`, `--publish always`). Prints a size report. |
+| `nextop doctor` | Node, packages, Electron binary, config, `main` entry, Windows Developer Mode. |
+| `nextop add <pkg>` | Installs a plugin and prints the registration snippet. |
+
+### 0.10 Testing (`nextop-app/testing`)
+
+`installMockDesktop({ invoke, commands, isMaximized })` installs a fake `window.desktop` /
+`window.nextop` and returns `{ calls, emit(channel, ...args), uninstall(), api }`.
+
+### 0.11 Distribution
+
+The template's `package.json → build` includes `electronFuses` (electron-builder ≥ 26), Win/Mac/Linux
+targets, and a GitHub `publish` target. `.github/workflows/release.yml` builds all three platforms
+on a `v*` tag and signs and notarizes when the `CSC_*` / `APPLE_*` secrets are set. Packaged apps are
+unpacked (`asar: false`). Expect several hundred MB, because Chromium and the Next.js runtime ship
+with the app.
 
 ---
 

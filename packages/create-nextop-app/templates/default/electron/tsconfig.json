@@ -1,15 +1,15 @@
 {
   "compilerOptions": {
-    "target": "ES2020",
+    "target": "ES2022",
     "module": "nodenext",
-    "rootDir": ".",
-    "outDir": "../dist/electron",
+    "moduleResolution": "nodenext",
+    "rootDir": "..",
+    "outDir": "../dist",
     "strict": true,
     "esModuleInterop": true,
-    "moduleResolution": "nodenext",
     "sourceMap": true,
-    "types": ["node", "electron"],
+    "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["**/*.ts"]
+  "include": ["**/*.ts", "../nextop.config.ts"]
 }

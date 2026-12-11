@@ -25,7 +25,9 @@
     "incremental": true,
     "resolveJsonModule": true,
     "paths": {
-      "@/*": ["./*"]
+      "@/*": [
+        "./*"
+      ]
     },
     "plugins": [
       {
@@ -44,6 +46,8 @@
     "node_modules",
     "dist",
     ".next",
-    "electron"
+    "electron",
+    "nextop.config.ts",
+    "release"
   ]
 }
