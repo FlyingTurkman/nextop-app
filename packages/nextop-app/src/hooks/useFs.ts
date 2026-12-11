@@ -1,29 +1,18 @@
+'use client'
+
 import { useCallback } from "react"
-
-
-
-
+import { getDesktop } from "./desktop.js"
 
 export function useFs() {
+    const readFile = useCallback(async (filePath: string): Promise<string | null> => {
+        const fs = getDesktop()?.fs
+        return fs ? await fs.readFile(filePath) : null
+    }, [])
 
+    const writeFile = useCallback(async (filePath: string, content: string): Promise<boolean | null> => {
+        const fs = getDesktop()?.fs
+        return fs ? await fs.writeFile(filePath, content) : null
+    }, [])
 
-  const readFile = useCallback(async (filePath: string) => {
-    if (typeof window == 'undefined' || !window.desktop?.fs) {
-      return null
-    }
-
-    return await window.desktop.fs.readFile(filePath)
-  }, [])
-  const writeFile = useCallback(async (filePath: string, content: string) => {
-    if (typeof window == 'undefined' || !window.desktop?.fs) {
-      return null
-    }
-
-    return await window.desktop.fs.writeFile(filePath, content)
-  }, [])
-
-  return {
-    readFile,
-    writeFile
-  }
+    return { readFile, writeFile }
 }

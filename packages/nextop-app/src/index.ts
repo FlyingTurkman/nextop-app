@@ -1,7 +1,7 @@
+export type * from './types.js'
 export * from './hooks/useFs.js'
 export * from './hooks/useWindow.js'
 export * from './hooks/useMenu.js'
-export type { NextopAppMenuItem } from './hooks/useMenu.js'
 export * from './hooks/useNotification.js'
 export * from './hooks/useShell.js'
 export * from './hooks/useClipboard.js'

@@ -1,6 +1,6 @@
 {
   "name": "create-nextop-app",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "NextOP framework starter CLI — scaffold a Next.js + Electron desktop app, secure by default.",
   "keywords": [
     "nextjs",
@@ -30,24 +30,27 @@
     "url": "https://github.com/FlyingTurkman/nextop-app/issues"
   },
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/index.js"
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "start": "node dist/index.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "chalk": "^5.0.0",
     "commander": "^11.0.0",
     "fs-extra": "^11.0.0",
-    "inquirer": "^9.0.0",
-    "path": "^0.12.7",
-    "prompts": "^2.4.2",
-    "typescript": "^5.9.3"
+    "prompts": "^2.4.2"
   },
   "devDependencies": {
     "@types/fs-extra": "^11.0.4",
-    "@types/prompts": "^2.4.9"
+    "@types/prompts": "^2.4.9",
+    "typescript": "^5.9.3",
+    "@types/node": "^25.0.3"
   },
   "files": [
     "dist",
     "templates"
-  ]
+  ],
+  "engines": {
+    "node": ">=18.17"
+  }
 }

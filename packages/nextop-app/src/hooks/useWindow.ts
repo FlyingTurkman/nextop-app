@@ -1,34 +1,34 @@
+'use client'
+
 import { useCallback, useEffect, useState } from "react"
+import { getDesktop } from "./desktop.js"
 
 export function useWindow() {
     const [isMaximized, setIsMaximized] = useState<boolean>(false)
     const [isAvailable, setIsAvailable] = useState<boolean>(false)
 
     useEffect(() => {
-        if (typeof window !== 'undefined' && window.desktop?.window) {
+        const win = getDesktop()?.window
+        if (win) {
             setIsAvailable(true)
-            window.desktop.window.isMaximized?.().then(setIsMaximized)
+            win.isMaximized().then(setIsMaximized)
         }
     }, [])
 
     const minimize = useCallback(() => {
-        window.desktop?.window?.minimize?.()
+        getDesktop()?.window?.minimize()
     }, [])
 
-    const maximize = useCallback(() => {
-        window.desktop?.window?.maximize?.()
-        setIsMaximized((prev) => !prev) 
+    const maximize = useCallback(async () => {
+        const win = getDesktop()?.window
+        if (!win) return
+        await win.maximize()
+        setIsMaximized(await win.isMaximized())
     }, [])
 
     const close = useCallback(() => {
-        window.desktop?.window?.close?.()
+        getDesktop()?.window?.close()
     }, [])
 
-    return {
-        minimize,
-        maximize,
-        close,
-        isMaximized,
-        isAvailable
-    }
+    return { minimize, maximize, close, isMaximized, isAvailable }
 }

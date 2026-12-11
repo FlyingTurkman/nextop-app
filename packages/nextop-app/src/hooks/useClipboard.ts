@@ -1,35 +1,18 @@
-import { useCallback } from "react";
+'use client'
 
+import { useCallback } from "react"
+import { getIpc } from "./desktop.js"
 
-
-
-
-
-
-
-
-
-
+export type ClipboardType = 'selection' | 'clipboard'
 
 export function useClipboard() {
-
-    const readText = useCallback(async ({ type = 'clipboard' }: { type?: 'selection' | 'clipboard' }) => {
-        
-        const desktop = (window as any).desktop
-
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('read-clipboard', type)
-        }
-
-        return ''
+    const readText = useCallback(async ({ type = 'clipboard' }: { type?: ClipboardType } = {}): Promise<string> => {
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<string>('read-clipboard', type) : ''
     }, [])
 
-    const writeText = useCallback(({ text, type = 'clipboard' }: { text: string, type?: 'selection' | 'clipboard' }) => {
-        const desktop = (window as any).desktop
-
-        if (desktop?.ipcRenderer) {
-            desktop.ipcRenderer.send('write-clipboard', { text, type })
-        }
+    const writeText = useCallback(({ text, type = 'clipboard' }: { text: string, type?: ClipboardType }) => {
+        getIpc()?.send('write-clipboard', { text, type })
     }, [])
 
     return { readText, writeText }

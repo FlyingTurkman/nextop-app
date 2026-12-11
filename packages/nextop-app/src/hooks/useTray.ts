@@ -1,10 +1,14 @@
+'use client'
+
 import { useCallback, useEffect, useRef } from "react"
+import { getIpc, serializeMenu } from "./desktop.js"
 import type { NextopAppMenuItem } from "./useMenu.js"
 
 export type UseTrayOptions = {
     tooltip?: string
+    /** Context menu. `click` handlers work (they are routed back over IPC by id). */
     menu?: NextopAppMenuItem[]
-    /** Overrides the default `assets/favicon.ico` tray icon. */
+    /** Tray icon path. Defaults to the `icon` passed to registerNextOP. */
     icon?: string
 }
 
@@ -13,35 +17,34 @@ export function useTray(options: UseTrayOptions = {}) {
     const createdRef = useRef(false)
 
     useEffect(() => {
-        const desktop = (window as any).desktop
-        if (!desktop?.ipcRenderer || createdRef.current) return
+        const ipc = getIpc()
+        if (!ipc || createdRef.current) return
         createdRef.current = true
 
-        desktop.ipcRenderer.invoke('tray:create', {
+        ipc.invoke('tray:create', {
             tooltip: options.tooltip,
-            menuTemplate: options.menu,
+            menuTemplate: serializeMenu(options.menu, 'tray'),
             icon: options.icon,
-        })
+        }).catch((error) => console.error(error))
 
         return () => {
-            desktop.ipcRenderer.send('tray:destroy')
+            ipc.send('tray:destroy')
             createdRef.current = false
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [])
 
     const setToolTip = useCallback((tooltip: string) => {
-        (window as any).desktop?.ipcRenderer?.send('tray:setToolTip', tooltip)
+        getIpc()?.send('tray:setToolTip', tooltip)
     }, [])
 
     const setMenu = useCallback((menu: NextopAppMenuItem[]) => {
-        (window as any).desktop?.ipcRenderer?.send('tray:setMenu', menu)
+        getIpc()?.send('tray:setMenu', serializeMenu(menu, 'tray'))
     }, [])
 
-    const onClick = useCallback((callback: () => void) => {
-        const desktop = (window as any).desktop
-        if (!desktop?.ipcRenderer) return () => {}
-        return desktop.ipcRenderer.on('tray:click', callback)
+    const onClick = useCallback((callback: () => void): (() => void) => {
+        const ipc = getIpc()
+        return ipc ? ipc.on('tray:click', callback) : () => {}
     }, [])
 
     return { setToolTip, setMenu, onClick }

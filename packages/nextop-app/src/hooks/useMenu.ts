@@ -1,15 +1,17 @@
+'use client'
 
-import { useState, useCallback } from 'react'
-
+import { useState, useCallback, useRef } from 'react'
+import { getDesktop, getIpc, serializeMenu } from './desktop.js'
 
 export type NextopAppMenuItem = {
   label?: string
   type?: 'normal' | 'separator' | 'submenu' | 'checkbox' | 'radio'
+  /** Runs in the renderer when the item is clicked (routed back over IPC by id). */
   click?: () => void
-  role?: 
-    | 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'pasteandmatchstyle' | 'selectall' | 'delete' 
-    | 'minimize' | 'close' | 'quit' | 'reload' | 'forcereload' | 'toggledevtools' 
-    | 'resetzoom' | 'zoomin' | 'zoomout' | 'togglefullscreen' | 'window' | 'help' 
+  role?:
+    | 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'pasteandmatchstyle' | 'selectall' | 'delete'
+    | 'minimize' | 'close' | 'quit' | 'reload' | 'forcereload' | 'toggledevtools'
+    | 'resetzoom' | 'zoomin' | 'zoomout' | 'togglefullscreen' | 'window' | 'help'
     | 'about' | 'services' | 'hide' | 'hideothers' | 'unhide' | 'showhelp' | 'front'
   accelerator?: string
   submenu?: NextopAppMenuItem[]
@@ -23,32 +25,25 @@ export type NextopAppMenuItem = {
   icon?: string
 }
 
-export function useMenu(): [NextopAppMenuItem[], (newMenu: NextopAppMenuItem[] | ((prev: NextopAppMenuItem[]) => NextopAppMenuItem[])) => void] {
+type MenuUpdate = NextopAppMenuItem[] | ((prev: NextopAppMenuItem[]) => NextopAppMenuItem[])
 
-  const [menu, _setInternalMenu] = useState<NextopAppMenuItem[]>(() => {
-    if (typeof window !== 'undefined' && (window as any).desktop?.menu) {
-      return (window as any).desktop.menu.menu || []
+export function useMenu(): [NextopAppMenuItem[], (newMenu: MenuUpdate) => void] {
+  const [menu, setInternalMenu] = useState<NextopAppMenuItem[]>([])
+  const menuRef = useRef(menu)
+
+  const setMenu = useCallback((newMenu: MenuUpdate) => {
+    const resolved = typeof newMenu === 'function' ? newMenu(menuRef.current) : newMenu
+    menuRef.current = resolved
+    setInternalMenu(resolved)
+
+    const template = serializeMenu(resolved, 'app') ?? []
+    const ipc = getIpc()
+    if (ipc) {
+      ipc.send('set-menu', template)
+    } else {
+      getDesktop()?.menu?.setMenu(template)
     }
-    return []
-  })
+  }, [])
 
-  const setMenu = useCallback((newMenu: NextopAppMenuItem[] | ((prev: NextopAppMenuItem[]) => NextopAppMenuItem[])) => {
-    if (typeof window !== 'undefined' && window.desktop.menu) {
-      const resolvedMenu = typeof newMenu === 'function' ? newMenu(menu) : newMenu
-
-      if (window.desktop.menu && window.desktop.menu.setMenu) {
-        window.desktop?.menu?.setMenu(resolvedMenu)
-        _setInternalMenu(resolvedMenu)
-      }
-    }
-  }, [menu])
-
-  return [
-    menu, 
-    setMenu
-  ] as [
-    NextopAppMenuItem[], 
-    (value: NextopAppMenuItem[] | ((prev: NextopAppMenuItem[]) => NextopAppMenuItem[])) => void
-  ]
-
+  return [menu, setMenu]
 }

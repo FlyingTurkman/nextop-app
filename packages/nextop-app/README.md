@@ -99,12 +99,13 @@ TypeScript 5, electron-builder 25.
 ## Main-process setup — `registerNextOP`
 
 Import from `nextop-app/main` and call it inside `app.whenReady()`, **after** the `BrowserWindow` is
-created.
+created and the Next server has started, and **before** `loadURL`.
 
 ```ts
 // electron/main.ts
 import { app, BrowserWindow } from "electron"
 import path from "path"
+import { randomBytes } from "crypto"
 import { startNextServer } from "./startNext"
 import { registerNextOP } from "nextop-app/main"
 
@@ -126,14 +127,21 @@ app.whenReady().then(async () => {
 
   mainWindow.once("ready-to-show", () => mainWindow?.show())
 
+  const dev = !app.isPackaged
+  const serverToken = randomBytes(32).toString("hex")
+  const nextServer = await startNextServer(dev ? process.cwd() : app.getAppPath(), dev, { token: serverToken })
+  const appOrigin = `http://127.0.0.1:${nextServer.port}`
+
   registerNextOP(mainWindow, {
+    appOrigin,                                   // exact origin (port included) trusted for IPC/navigation
+    serverToken,                                 // only this app's windows can reach the local server
+    preload: path.join(__dirname, "preload.js"), // preload for internal windows
+    icon: path.join(__dirname, "assets", "favicon.ico"),
     fs:    { mode: "allowed", allowedRoots: [app.getPath("userData")] },
     shell: { mode: "none", allowedCommands: [], requireConsent: true },
   })
 
-  const dev = !app.isPackaged
-  const nextServer = await startNextServer(dev ? process.cwd() : app.getAppPath(), dev)
-  await mainWindow.loadURL(`http://127.0.0.1:${nextServer.port}`)
+  await mainWindow.loadURL(appOrigin)
 })
 ```
 
@@ -179,9 +187,10 @@ export default function Page() {
 ## Components
 
 - **`<Link>`** (`nextop-app/link`) — a `next/link` wrapper with `isExternal` (opens in the system
-  browser) and `target="_blank"` (opens a secure internal Electron window via `internalOptions`).
-- **`<VirtualList>`** (`nextop-app/virtual-list`) — lightweight virtualization that only renders
-  children near the viewport (`IntersectionObserver`, 300px overscan).
+  browser) and `target="_blank"` (opens an internal Electron window on the app's own origin;
+  `internalOptions` accepts cosmetic window options only — never `webPreferences`).
+- **`<VirtualList>`** (`nextop-app/virtual-list`) — real windowing with `itemHeight`; without it,
+  off-screen rows become placeholders sized to their measured height.
 
 ## Security model
 
@@ -192,13 +201,18 @@ Both the filesystem and shell layers are **mode-based** with **security-first de
 | **Filesystem** (`useFs`) | `'all'` (any path) · `'allowed'` (confined to `allowedRoots`, traversal blocked) · `'none'` | `'allowed'` |
 | **Shell** (`useShell`) | `'all'` · `'allowed'` (allowlist) · `'none'`. Always `spawn(cmd, args, { shell:false })` → no shell injection. `requireConsent` shows a native confirmation dialog. | `'none'`, `requireConsent: true` |
 
-- **Navigation guards:** `will-navigate` to a non-`localhost`/`127.0.0.1` origin is blocked (external
-  links open in the system browser); `setWindowOpenHandler` denies all popups. `sandbox: true` on the
-  main window and internal windows.
-- **The Next.js backend runs on the user's machine.** It binds to `127.0.0.1` only. **Never embed
-  central/shared DB credentials** in app code or `.env` (the package ships readable, `asar: false`) —
-  use a remote API with per-user tokens. The localhost API has no auth by default; add your own to
-  sensitive Route Handlers.
+- **Exact app origin:** with `appOrigin`, only pages on that exact origin (scheme + host + **port**)
+  may call NextOP IPC channels, be navigated to, or be opened as internal windows.
+- **Navigation guards:** navigation off the app origin is blocked (external links open in the system
+  browser); `setWindowOpenHandler` denies all popups. `sandbox: true` on the main window and
+  internal windows, whose `webPreferences` can never be set from the renderer.
+- **External URLs:** `openExternal` only opens `https:`, `http:` and `mailto:` by default
+  (`externalProtocols`); `file:`, `smb:`, `ms-msdt:` … are refused.
+- **The Next.js backend runs on the user's machine.** It binds to `127.0.0.1` only, checks the
+  `Host` header (DNS rebinding) and, with `serverToken`, rejects requests without the per-launch
+  `x-nextop-token` header (other local processes, CSRF). **Never embed central/shared DB
+  credentials** in app code or `.env` (the package ships readable, `asar: false`) — use a remote API
+  with per-user tokens.
 - **CSP is intentionally not auto-applied** — a strict CSP breaks Next.js (HMR `eval`, inline styles).
   Treat it as per-app, opt-in.
 - **IPC channel allowlist:** `preload.ts` validates every `invoke`/`send`/`on` against an allowlist;

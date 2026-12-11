@@ -1,4 +1,7 @@
+'use client'
+
 import { useEffect, useRef, useState } from "react"
+import { getIpc } from "./desktop.js"
 
 /**
  * Registers a system-wide keyboard shortcut (works even when the app isn't focused).
@@ -10,23 +13,23 @@ export function useGlobalShortcut(accelerator: string | null, callback: () => vo
     callbackRef.current = callback
 
     useEffect(() => {
-        const desktop = (window as any).desktop
-        if (!desktop?.ipcRenderer || !accelerator) return
+        const ipc = getIpc()
+        if (!ipc || !accelerator) return
 
         let cancelled = false
 
-        desktop.ipcRenderer.invoke('global-shortcut:register', accelerator).then((ok: boolean) => {
-            if (!cancelled) setIsRegistered(ok)
-        })
+        ipc.invoke<boolean>('global-shortcut:register', accelerator)
+            .then((ok) => { if (!cancelled) setIsRegistered(ok) })
+            .catch(() => { if (!cancelled) setIsRegistered(false) })
 
-        const unsubscribe = desktop.ipcRenderer.on('global-shortcut:triggered', (fired: string) => {
+        const unsubscribe = ipc.on('global-shortcut:triggered', (fired: string) => {
             if (fired === accelerator) callbackRef.current()
         })
 
         return () => {
             cancelled = true
             unsubscribe()
-            desktop.ipcRenderer.send('global-shortcut:unregister', accelerator)
+            ipc.send('global-shortcut:unregister', accelerator)
             setIsRegistered(false)
         }
     }, [accelerator])

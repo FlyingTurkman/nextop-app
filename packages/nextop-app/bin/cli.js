@@ -1,8 +1,73 @@
 #!/usr/bin/env node
 
 import { spawn, execSync } from 'child_process'
-import { existsSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { createRequire } from 'module'
 import path from 'path'
+
+
+function devEnv() {
+  return { ...process.env, NEXTOP_RUNTIME: 'true', NODE_ENV: 'development' }
+}
+
+/** The project's own Electron binary (the `electron` package exports its path), or null. */
+function resolveElectronBinary(root) {
+  try {
+    const binary = createRequire(path.join(root, 'package.json'))('electron')
+    return typeof binary === 'string' && existsSync(binary) ? binary : null
+  } catch {
+    return null
+  }
+}
+
+const pidFile = (root) => path.join(root, 'node_modules', '.cache', 'nextop', 'dev.pid')
+
+function writeDevPid(root, pid) {
+  try {
+    mkdirSync(path.dirname(pidFile(root)), { recursive: true })
+    writeFileSync(pidFile(root), String(pid))
+  } catch {
+    // best-effort
+  }
+}
+
+function clearDevPid(root) {
+  rmSync(pidFile(root), { force: true })
+}
+
+/** Is `pid` still an Electron process? (Guards against killing an unrelated process that reused the PID.) */
+function isElectronProcess(pid) {
+  try {
+    const output = process.platform === 'win32'
+      ? execSync(`tasklist /FI "PID eq ${pid}" /FO CSV /NH`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      : execSync(`ps -p ${pid} -o comm=`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    return /electron/i.test(output)
+  } catch {
+    return false
+  }
+}
+
+function stopPreviousDevInstance(root) {
+  let pid
+  try {
+    pid = Number.parseInt(readFileSync(pidFile(root), 'utf8'), 10)
+  } catch {
+    return
+  }
+  if (Number.isInteger(pid) && pid > 0 && isElectronProcess(pid)) {
+    console.log(`Stopping the previous dev instance of this project (PID ${pid})...`)
+    try {
+      if (process.platform === 'win32') {
+        execSync(`taskkill /F /T /PID ${pid}`, { stdio: 'ignore' })
+      } else {
+        process.kill(pid, 'SIGTERM')
+      }
+    } catch {
+      // already gone
+    }
+  }
+  clearDevPid(root)
+}
 
 
 /** Compiles the Electron layer (tsc) and copies assets to dist. Shared step for dev and build. */
@@ -33,13 +98,9 @@ async function run() {
   if (command === 'dev') {
     console.log('NextOP dev starting...')
 
-    try {
-      if (process.platform === 'win32') {
-        execSync('taskkill /F /IM electron.exe /T', { stdio: 'ignore' })
-      }
-    } catch (e) {
-
-    }
+    // Stop only the Electron instance a previous `nextop dev` of THIS project left running
+    // (never every electron.exe on the machine).
+    stopPreviousDevInstance(root)
 
     try {
       compileElectron(root)
@@ -50,18 +111,21 @@ async function run() {
     }
 
     console.log("NextOP starting...")
-    const electron = spawn('npx', ['electron', '.'], {
-      cwd: root,
-      stdio: 'inherit',
-      shell: true,
-      env: {
-        ...process.env,
-        NEXTOP_RUNTIME: 'true',
-        NODE_ENV: 'development'
-      }
-    })
+    const electronBinary = resolveElectronBinary(root)
+    const electron = electronBinary
+      ? spawn(electronBinary, ['.'], { cwd: root, stdio: 'inherit', env: devEnv() })
+      : spawn('npx', ['electron', '.'], { cwd: root, stdio: 'inherit', shell: true, env: devEnv() })
+
+    if (electronBinary && electron.pid) {
+      writeDevPid(root, electron.pid)
+    }
+
+    const forward = (signal) => () => { if (!electron.killed) electron.kill(signal) }
+    process.on('SIGINT', forward('SIGINT'))
+    process.on('SIGTERM', forward('SIGTERM'))
 
     electron.on('close', (code) => {
+      clearDevPid(root)
       console.log(`Electron closed by code: ${code}.`)
       process.exit(code ?? 0)
     })

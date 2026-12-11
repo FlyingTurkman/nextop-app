@@ -1,48 +1,36 @@
+'use client'
+
 import { useCallback } from "react"
+import { getIpc } from "./desktop.js"
 
 /**
  * Unencrypted, JSON-persisted key/value storage (electron-store-like) for settings/preferences.
- * For secrets, use useSecureStore instead — this never encrypts.
+ * Writes are serialized and atomic in the main process. For secrets, use useSecureStore instead.
  */
 export function useStore<T = unknown>() {
     const getItem = useCallback(async (key: string): Promise<T | null> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('store:get', key)
-        }
-        return null
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<T | null>('store:get', key) : null
     }, [])
 
     const setItem = useCallback(async (key: string, value: T): Promise<boolean> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('store:set', key, value)
-        }
-        return false
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<boolean>('store:set', key, value) : false
     }, [])
 
     const removeItem = useCallback(async (key: string): Promise<boolean> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('store:remove', key)
-        }
-        return false
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<boolean>('store:remove', key) : false
     }, [])
 
     const hasItem = useCallback(async (key: string): Promise<boolean> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('store:has', key)
-        }
-        return false
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<boolean>('store:has', key) : false
     }, [])
 
     const clear = useCallback(async (): Promise<boolean> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('store:clear')
-        }
-        return false
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<boolean>('store:clear') : false
     }, [])
 
     return { getItem, setItem, removeItem, hasItem, clear }

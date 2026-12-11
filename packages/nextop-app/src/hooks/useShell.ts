@@ -1,6 +1,7 @@
-import { useCallback } from "react";
+'use client'
 
-
+import { useCallback } from "react"
+import { getIpc } from "./desktop.js"
 
 export type ShellResult = {
     success: boolean
@@ -9,28 +10,13 @@ export type ShellResult = {
     error: string | null
 }
 
-
-
-
-
-
-
-
-
 export function useShell() {
-    const execute = useCallback( async ( command: string, args: string[] = []): Promise<ShellResult> => {
-        const desktop = (window as any).desktop
-
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('shell-execute', { command, args })
+    const execute = useCallback(async (command: string, args: string[] = []): Promise<ShellResult> => {
+        const ipc = getIpc()
+        if (ipc) {
+            return await ipc.invoke<ShellResult>('shell-execute', { command, args })
         }
-
-        return {
-            success: false,
-            stdout: '',
-            stderr: '',
-            error: 'NextOP: Desktop API not found.'
-        }
+        return { success: false, stdout: '', stderr: '', error: 'NextOP: Desktop API not found.' }
     }, [])
 
     return { execute }

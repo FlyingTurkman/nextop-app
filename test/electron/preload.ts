@@ -43,6 +43,7 @@ const SEND_CHANNELS = [
 
 // Channels that can be listened to (main → renderer).
 const RECEIVE_CHANNELS: string[] = [
+  "menu:click",
   "tray:click",
   "global-shortcut:triggered"
 ]

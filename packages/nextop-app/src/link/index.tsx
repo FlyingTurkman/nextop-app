@@ -1,52 +1,14 @@
-import NextLink, { LinkProps as NextLinkProps } from 'next/link'
-import { MouseEvent, ReactNode } from 'react'
+'use client'
 
-type InternalWebPreferences = {
-    accessibleTitle?: string
-    additionalArguments?: string[]
-    allowRunningInsecureContent?: boolean
-    autoplayPolicy?: ('no-user-gesture-required' | 'user-gesture-required' | 'document-user-activation-required')
-    backgroundThrottling?: boolean
-    contextIsolation?: boolean
-    defaultEncoding?: string
-    //defaultFontFamily?: DefaultFontFamily;
-    defaultFontSize?: number
-    defaultMonospaceFontSize?: number
-    devTools?: boolean
-    disableBlinkFeatures?: string
-    disableDialogs?: boolean
-    disableHtmlFullscreenWindowResize?: boolean
-    enableDeprecatedPaste?: boolean
-    enablePreferredSizeMode?: boolean
-    enableWebSQL?: boolean
-    experimentalFeatures?: boolean
-    imageAnimationPolicy?: ('animate' | 'animateOnce' | 'noAnimation')
-    images?: boolean
-    javascript?: boolean
-    minimumFontSize?: number
-    navigateOnDragDrop?: boolean
-    nodeIntegration?: boolean
-    nodeIntegrationInSubFrames?: boolean
-    nodeIntegrationInWorker?: boolean
-    //offscreen?: (Offscreen) | (boolean)
-    partition?: string
-    plugins?: boolean
-    preload?: string
-    safeDialogs?: boolean
-    safeDialogsMessage?: string
-    sandbox?: boolean
-    scrollBounce?: boolean
-    //session?: Session
-    spellcheck?: boolean
-    textAreasAreResizable?: boolean
-    transparent?: boolean
-    v8CacheOptions?: ('none' | 'code' | 'bypassHeatCheck' | 'bypassHeatCheckAndEagerCompile')
-    webgl?: boolean
-    webSecurity?: boolean
-    webviewTag?: boolean
-    zoomFactor?: number
-}
+import NextLink, { type LinkProps as NextLinkProps } from 'next/link'
+import type { MouseEvent, ReactNode } from 'react'
+import { getIpc } from '../hooks/desktop.js'
 
+/**
+ * Cosmetic options for an internal window opened by `<Link target="_blank">`.
+ * `webPreferences` and `icon` are intentionally not accepted: internal windows always use NextOP's
+ * secure webPreferences, and their icon comes from registerNextOP's `icon` option.
+ */
 export type InternalWindowOptions = {
     width?: number
     height?: number
@@ -70,51 +32,49 @@ export type InternalWindowOptions = {
     simpleFullscreen?: boolean
     skipTaskbar?: boolean
     title?: string
-    icon?: string
     frame?: boolean
     autoHideMenuBar?: boolean
     backgroundColor?: string
     hasShadow?: boolean
     opacity?: number
     transparent?: boolean
-    webPreferences?: InternalWebPreferences
 }
-
 
 export type LinkProps = NextLinkProps & {
     isExternal?: boolean
     children?: ReactNode
     className?: string
     target?: string
+    /** Options for the internal window opened by `target="_blank"` (same-origin hrefs only). */
     internalOptions?: InternalWindowOptions
 }
-
-
-
-
 
 export default function Link({ isExternal = false, href, onClick, children, className, target, internalOptions, ...props }: LinkProps) {
     return (
         <NextLink
-        {...props}
-        href={href}
-        className={className}
-        onClick={((e: MouseEvent<HTMLAnchorElement>) => {
+            {...props}
+            href={href}
+            className={className}
+            target={target}
+            onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                onClick?.(e)
+                if (e.defaultPrevented) return
 
-            const desktop = (window as any).desktop
-            if (onClick) {
-                onClick(e)
-            }
-            
-            if (isExternal === true && typeof href === 'string') {
-                (window as any).nextop?.openExternal(href)
-                e.preventDefault()
-            } else if (target == '_blank') {
-                desktop.ipcRenderer.send('open-internal-window', href, internalOptions)
-                e.preventDefault()
-            }
-            
-        })}
+                // Outside Electron (web), fall through to normal link behaviour.
+                if (typeof window === 'undefined' || !window.desktop) return
+
+                if (isExternal && typeof href === 'string') {
+                    window.nextop?.openExternal(href)
+                    e.preventDefault()
+                } else if (target === '_blank') {
+                    const ipc = getIpc()
+                    if (ipc) {
+                        const url = typeof href === 'string' ? href : e.currentTarget.href
+                        ipc.send('open-internal-window', url, internalOptions)
+                        e.preventDefault()
+                    }
+                }
+            }}
         >
             {children}
         </NextLink>

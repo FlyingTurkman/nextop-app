@@ -1,7 +1,7 @@
 {
   "name": "nextop-app",
-  "version": "1.1.1",
-  "description": "The fullstack React framework for the desktop — a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
+  "version": "1.2.0",
+  "description": "The fullstack React framework for the desktop â€” a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
   "keywords": [
     "nextjs",
     "electron",
@@ -51,25 +51,37 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json"
-  },
-  "dependencies": {
-    "concurrently": "^8.2.2",
-    "wait-on": "^7.2.0"
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test",
+    "prepublishOnly": "npm run build && npm test"
   },
   "peerDependencies": {
+    "electron": ">=30",
     "next": "^16.1.0",
     "react": ">=18",
     "react-dom": ">=18"
   },
   "devDependencies": {
     "@types/node": "^25.0.3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "electron": "^39.8.10",
     "next": "^16.3.1",
-    "react": "^18.3.0",
-    "react-dom": "^18.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "peerDependenciesMeta": {
+    "electron": {
+      "optional": true
+    }
   }
 }

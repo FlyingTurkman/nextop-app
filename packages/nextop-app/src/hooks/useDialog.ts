@@ -1,4 +1,7 @@
+'use client'
+
 import { useCallback } from "react"
+import { getIpc } from "./desktop.js"
 
 export type NextopDialogFilter = { name: string; extensions: string[] }
 
@@ -23,19 +26,13 @@ export type NextopSaveDialogOptions = {
 /** Native open/save dialogs. Picked paths still go through useFs's own security mode when read/written. */
 export function useDialog() {
     const showOpenDialog = useCallback(async (options?: NextopOpenDialogOptions): Promise<string[] | null> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('dialog:showOpenDialog', options)
-        }
-        return null
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<string[] | null>('dialog:showOpenDialog', options) : null
     }, [])
 
     const showSaveDialog = useCallback(async (options?: NextopSaveDialogOptions): Promise<string | null> => {
-        const desktop = (window as any).desktop
-        if (desktop?.ipcRenderer) {
-            return await desktop.ipcRenderer.invoke('dialog:showSaveDialog', options)
-        }
-        return null
+        const ipc = getIpc()
+        return ipc ? await ipc.invoke<string | null>('dialog:showSaveDialog', options) : null
     }, [])
 
     return { showOpenDialog, showSaveDialog }
