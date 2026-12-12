@@ -95,6 +95,13 @@ check('geolocation permission denied by default', perm.value === 'denied', Strin
 // ── Server Action → main-process command through the utility-process bridge ──
 await main.evaluate(`location.href = '/demo'`)
 await sleep(6000)
+// The Next dev overlay lists runtime / hydration errors as "N Issue(s)" in a shadow root.
+const issues = await main.evaluate(`(() => {
+  const root = document.querySelector('nextjs-portal')?.shadowRoot
+  const badge = root && [...root.querySelectorAll('button')].find((b) => /Issue/.test(b.textContent))
+  return badge ? badge.textContent.trim() : 'none'
+})()`)
+check('demo page renders without Next.js errors (hydration)', issues.value === 'none', String(issues.value ?? issues.error))
 const action = await main.evaluate(`(async () => {
   const form = document.querySelector('form')
   if (!form) return 'no form (page not loaded yet)'
@@ -109,7 +116,7 @@ const action = await main.evaluate(`(async () => {
 check('Server Action calls a main-process command + desktop.app.getVersion', typeof action.value === 'string' && /Hello, Grace.*via Server Action.*app v/.test(action.value), (action.value ?? action.error ?? '').trim())
 
 // ── Navigation guard + internal window capabilities ──
-const nav = await main.evaluate(`(async () => { location.href = 'https://example.com/'; await new Promise((r) => setTimeout(r, 1500)); return location.origin })()`)
+const nav = await main.evaluate(`(async () => { location.href = 'https://nextopapp.vercel.app/'; await new Promise((r) => setTimeout(r, 1500)); return location.origin })()`)
 check('navigation to a foreign origin is blocked', nav.value === origin, String(nav.value ?? nav.error))
 
 await main.evaluate(`window.desktop.ipcRenderer.send('open-internal-window', 'https://attacker.example/', { webPreferences: { nodeIntegration: true } })`)

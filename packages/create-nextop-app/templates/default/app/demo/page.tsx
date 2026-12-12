@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useState, useTransition } from 'react'
 import { createCommandClient, hasDesktopCommands } from 'nextop-app/commands/client'
 import type { commands } from '@/electron/commands'
 import { serverGreet } from './actions'
@@ -10,6 +10,10 @@ const api = createCommandClient<typeof commands>()
 export default function DemoPage() {
     const [output, setOutput] = useState<string[]>([])
     const [pending, startTransition] = useTransition()
+    // Checked after mount: the server render has no window.desktop, so reading it during render
+    // would make the server and client HTML differ (hydration error).
+    const [inDesktop, setInDesktop] = useState(true)
+    useEffect(() => setInDesktop(hasDesktopCommands()), [])
     const print = (line: string) => setOutput((prev) => [...prev, line])
 
     const run = (label: string, task: () => Promise<unknown>) => () =>
@@ -25,7 +29,7 @@ export default function DemoPage() {
     return (
         <main className="mx-auto flex max-w-2xl flex-col gap-4 p-8 font-mono text-sm text-white">
             <h1 className="text-xl font-bold">NextOP commands demo</h1>
-            {!hasDesktopCommands() && <p className="text-amber-400">Open this page inside the desktop app.</p>}
+            {!inDesktop && <p className="text-amber-400">Open this page inside the desktop app.</p>}
 
             <div className="flex flex-wrap gap-2">
                 <button className="rounded bg-white/10 px-3 py-1.5" onClick={run('greet', () => api.greet({ name: 'Ada' }))}>
