@@ -1,5 +1,13 @@
+import path from 'node:path'
+
+// This repo has two lockfiles (the repo root and test/), and the linked nextop-app lives outside
+// test/: trace and bundle from the repo root, and say so, so Next doesn't have to guess (warning).
+const repoRoot = path.join(import.meta.dirname, '..')
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+    turbopack: { root: repoRoot },
+    outputFileTracingRoot: repoRoot,
     // The desktop package is read-only, so the image optimization cache cannot be written;
     // disable optimization and serve images as-is.
     images: {

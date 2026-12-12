@@ -57,6 +57,8 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
 - `registerNextOP` option `onIpcCall` reports every IPC message on a NextOP channel.
 
 ### Fixes
+- Windows: `nextop dev` / `start` output keeps its Unicode characters (✓, ⚠ showed as "Ô£ô" in
+  the console's OEM code page); Electron's output now goes through the CLI's Node process.
 - Windows dev: no more empty terminal window next to the app. Electron's processes have no console,
   so the `node` workers Turbopack starts (PostCSS, loaders) each opened one. Under `nextop dev` on
   Windows the Next server now runs in a Node process with a hidden console that its workers

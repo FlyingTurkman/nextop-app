@@ -93,9 +93,14 @@ const log = (message) => console.log(`\x1b[36m[nextop]\x1b[0m ${message}`)
 
 function spawnElectron(root, env) {
   const electronBinary = resolveElectronBinary(root)
+  // On Windows Electron writes UTF-8 bytes straight to the console, which shows them in the OEM
+  // code page (✓ → "Ô£ô"). Piping through this Node process lets libuv write proper Unicode.
+  const stdio = process.platform === 'win32' ? ['inherit', 'pipe', 'pipe'] : 'inherit'
   const child = electronBinary
-    ? spawn(electronBinary, ['.'], { cwd: root, stdio: 'inherit', env })
-    : spawn('npx', ['electron', '.'], { cwd: root, stdio: 'inherit', shell: true, env })
+    ? spawn(electronBinary, ['.'], { cwd: root, stdio, env })
+    : spawn('npx', ['electron', '.'], { cwd: root, stdio, shell: true, env })
+  child.stdout?.pipe(process.stdout)
+  child.stderr?.pipe(process.stderr)
   if (electronBinary && child.pid) writeDevPid(root, child.pid)
   return child
 }

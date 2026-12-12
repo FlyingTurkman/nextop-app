@@ -57,7 +57,7 @@ export function resolveDevIndicator(setting: boolean | DevIndicatorConfig | unde
         position: isPosition(config.position) ? config.position : "bottom-left",
         build: config.build !== false,
         buildTarget: isBuildTarget(config.buildTarget) ? config.buildTarget : "dir",
-        devtoolsMode: isDevToolsMode(config.devtoolsMode) ? config.devtoolsMode : "detach",
+        devtoolsMode: isDevToolsMode(config.devtoolsMode) ? config.devtoolsMode : "bottom",
     }
 }
 

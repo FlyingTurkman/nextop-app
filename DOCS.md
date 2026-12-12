@@ -321,7 +321,7 @@ indicator, with the desktop side Next can't see. Click it for a panel with:
   `build.directories.output`). One build at a time for the whole app; the badge pulses orange
   while it runs. The dev server keeps running (Next 16 keeps dev output in `.next/dev`).
 - **Settings:** badge corner, default build target, and where the DevTools button opens DevTools
-  (own window, docked right, docked bottom). Saved per app in
+  (docked bottom by default, docked right, or its own window). Saved per app in
   `<userData>/nextop-dev-indicator.json`, over the config values; **Reset to config** drops them.
 - **Actions:** reload the window, open DevTools, restart the Next server.
 
@@ -335,7 +335,7 @@ export default defineConfig({
     //     position: "bottom-right",              // or "bottom-left" (default) / "top-left" / "top-right"
     //     build: false,                          // no Build tab
     //     buildTarget: "installer",              // preselected build; default "dir"
-    //     devtoolsMode: "right",                 // "detach" (default) / "right" / "bottom"
+    //     devtoolsMode: "detach",                // "bottom" (default) / "right" / "detach" (own window)
     // },
 })
 ```

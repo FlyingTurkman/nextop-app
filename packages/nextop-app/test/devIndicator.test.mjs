@@ -7,7 +7,7 @@ import {
     resolveDevIndicator, createDevLog, scanAppRoutes, sanitizeDevSettings, createDevSettingsStore, releaseDir,
 } from '../dist/runtime/devIndicator.js'
 
-const DEFAULTS = { position: 'bottom-left', build: true, buildTarget: 'dir', devtoolsMode: 'detach' }
+const DEFAULTS = { position: 'bottom-left', build: true, buildTarget: 'dir', devtoolsMode: 'bottom' }
 
 test('dev indicator: on by default in dev, never in production', () => {
     assert.deepEqual(resolveDevIndicator(undefined, true), DEFAULTS)
@@ -42,7 +42,7 @@ test('dev settings: sanitized, saved over the config, reset drops the file', () 
         assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { position: 'top-right' })
         // A new launch reads the saved value; the config's build flag can't be changed from the panel.
         assert.deepEqual(createDevSettingsStore(file, { ...DEFAULTS, build: false }).get(), { ...DEFAULTS, build: false, position: 'top-right' })
-        assert.deepEqual(store.defaults(), { position: 'bottom-left', buildTarget: 'dir', devtoolsMode: 'detach' })
+        assert.deepEqual(store.defaults(), { position: 'bottom-left', buildTarget: 'dir', devtoolsMode: 'bottom' })
         assert.deepEqual(store.reset(), DEFAULTS)
         assert.equal(fs.existsSync(file), false)
     } finally {

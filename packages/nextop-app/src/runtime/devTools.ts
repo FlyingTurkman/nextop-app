@@ -100,13 +100,31 @@ export function createDevTools(options: DevToolsOptions) {
     for (const contents of webContents.getAllWebContents()) watch(contents)
     app.on("web-contents-created", (_event, contents) => watch(contents))
 
-    /** A line the Next server wrote to stderr (console.error / console.warn, compile errors). */
+    /**
+     * A line the Next server wrote to stderr. Next also uses stderr for notices, and one message
+     * spans several lines (a warning's explanation, a stack trace): lines arriving right after an
+     * entry are appended to it. Only lines that look like errors count as errors (badge).
+     */
+    let lastServerEntry: DevConsoleEntry | null = null
+    let lastServerLineAt = 0
     const serverLine = (line: string) => {
-        const text = line.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").trim()
+        const raw = line.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+        const text = raw.trim()
+        const now = Date.now()
         if (!text) return
-        const level = /^(⚠|warn)/i.test(text) ? "warning" : "error"
-        if (level === "error") consoleErrorsTotal++
-        consoleLog.push({ at: Date.now(), level, source: "Next server", windowId: null, message: text.slice(0, 4000) })
+        // Progress / success notices (✓ Compiled, ○ …, ▲ Next.js) aren't problems.
+        if (/^[✓○▲●ƒ]/.test(text)) { lastServerEntry = null; return }
+        const continuation = lastServerEntry && now - lastServerLineAt < 150 && !/^(⚠|⨯|✖)/.test(text)
+        lastServerLineAt = now
+        if (continuation && lastServerEntry) {
+            if (lastServerEntry.message.length < 4000) lastServerEntry.message = `${lastServerEntry.message}\n${raw.trimEnd()}`.slice(0, 4000)
+            return
+        }
+        const isError = /^(⨯|✖)/.test(text) || /\b[A-Z]?\w*Error\b[:\]]|^error\b/i.test(text)
+        const level = isError ? "error" : "warning"
+        if (isError) consoleErrorsTotal++
+        lastServerEntry = { at: now, level, source: "Next server", windowId: null, message: text.slice(0, 4000) }
+        consoleLog.push(lastServerEntry)
     }
 
     // ── Processes ─────────────────────────────────────────────────────────────────────────────

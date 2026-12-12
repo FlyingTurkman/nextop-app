@@ -55,7 +55,7 @@ export type DevIndicatorConfig = {
     build?: boolean
     /** Preselected build: "dir" = unpacked app folder (fast), "installer" = full package. Default "dir". */
     buildTarget?: "dir" | "installer"
-    /** Where the panel's DevTools button opens DevTools. Default "detach" (own window). */
+    /** Where the panel's DevTools button opens DevTools. Default "bottom" (docked at the bottom). */
     devtoolsMode?: "detach" | "right" | "bottom"
 }
 
