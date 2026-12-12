@@ -21,13 +21,13 @@ a real Next server, not a static export. On top of it you get typed, validated n
 capability-based security model, and the desktop essentials (auto-update, deep links, single
 instance, window state, splash screen, tray, shortcuts, SQLite).
 
-> **Version 2.0 is in canary** (`npm i nextop-app@next`). 1.x apps keep working, see
+> **Upgrading from 1.x?** 1.x apps keep working on 2.0, see
 > [MIGRATION.md](https://github.com/FlyingTurkman/nextop-app/blob/main/MIGRATION.md).
 
 ## Quick start
 
 ```bash
-npx create-nextop-app@next my-app
+npx create-nextop-app@latest my-app
 cd my-app
 npm run dev      # Next HMR + Electron restarts when electron/ or nextop.config.ts change
 npm run start    # production mode locally, without packaging

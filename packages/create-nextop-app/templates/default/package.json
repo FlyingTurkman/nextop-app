@@ -62,7 +62,7 @@
   },
   "dependencies": {
     "next": "^16.3.1",
-    "nextop-app": "2.0.0-canary.0",
+    "nextop-app": "^2.0.0",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "zod": "^3.25.0"

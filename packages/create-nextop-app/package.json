@@ -1,6 +1,6 @@
 {
   "name": "create-nextop-app",
-  "version": "2.0.0-canary.0",
+  "version": "2.0.0",
   "description": "NextOP framework starter CLI — scaffold a Next.js + Electron desktop app, secure by default.",
   "keywords": [
     "nextjs",

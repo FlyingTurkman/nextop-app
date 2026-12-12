@@ -1,6 +1,6 @@
 {
   "name": "nextop-app",
-  "version": "2.0.0-canary.0",
+  "version": "2.0.0",
   "description": "The fullstack React framework for the desktop â€” a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
   "keywords": [
     "nextjs",

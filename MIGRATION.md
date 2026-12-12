@@ -19,7 +19,7 @@ apps too:
 1. **Upgrade the packages**
 
    ```bash
-   npm i nextop-app@next zod
+   npm i nextop-app@^2.0.0 zod
    npm i -D electron-builder@^26
    npm uninstall cpx
    ```

@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0-canary.0 — `nextop-app` / `create-nextop-app` (npm tag `next`)
+## 2.0.0 — `nextop-app` / `create-nextop-app`
 
 NextOP takes over the Electron layer. Apps describe themselves in `nextop.config.ts`, and the
 framework ships the main process, the preload and the Next server process. See

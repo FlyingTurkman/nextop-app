@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| 2.0.x (canary) | ✅ |
+| 2.0.x | ✅ |
 | 1.2.x | ✅ security fixes |
 | < 1.2 | ❌ upgrade to 1.2+ (critical fixes, see CHANGELOG) |
 

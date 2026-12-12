@@ -9,10 +9,10 @@ source material for the project's documentation.
 React ecosystem. Goal: combine the Next.js development experience with Electron's native
 capabilities to make desktop app development easy.
 
-Both packages are at `2.0.0-canary.0` on branch `v2.0.0-canary` (npm `next` tag); `1.2.0` is the
-stable release on `main` (see `CHANGELOG.md`, `MIGRATION.md`).
+Both packages are at `2.0.0` (see `CHANGELOG.md`; upgrading from 1.x: `MIGRATION.md`). The 1.x API
+(`registerNextOP` + app-owned preload/server) still works; 1.2.x gets security fixes only.
 
-## 2.0 Architecture (canary)
+## 2.0 Architecture
 
 - **Config-driven:** the app's `electron/main.ts` is just `createApp(config)` (`nextop-app/runtime`);
   everything lives in `nextop.config.ts` (`defineConfig` from `nextop-app/config`).
@@ -43,22 +43,25 @@ published packages plus a test/example app:
 
 | Path | Package | Role |
 |------|---------|------|
-| `packages/create-nextop-app` | `create-nextop-app` (1.2.0) | CLI that scaffolds a project via `npx create-nextop-app` |
-| `packages/nextop-app` | `nextop-app` (1.2.0) | Runtime library: React hooks + Electron main-process IPC registration |
+| `packages/create-nextop-app` | `create-nextop-app` (2.0.0) | CLI that scaffolds a project via `npx create-nextop-app` |
+| `packages/nextop-app` | `nextop-app` (2.0.0) | Runtime (`createApp`), preload, server bridge, commands, React hooks, `nextop` CLI |
 | `test/` | — | Live test/example copy of the scaffolded template (uses a linked `nextop-app`) |
+| `e2e/` | — | `run.mjs` (scaffold + launch) and `checks.mjs` (CDP security/feature checks) |
 
 `packages/create-nextop-app/templates/default/` is the project template the CLI copies. Edit there
 to change the experience for newly created apps.
 
 ## Core Architecture (IMPORTANT)
 
-NextOP does **NOT** statically export Next.js. Instead it runs a **live Next.js HTTP server** inside
-the Electron main process:
+NextOP does **NOT** statically export Next.js. Instead it runs a **live Next.js HTTP server** in an
+Electron `utilityProcess` (1.x: inside the main process):
 
 ```
-Electron app.whenReady()
-  → startNextServer(): create next({ dir, dev }) instance + http.createServer → localhost:3000
-  → BrowserWindow.loadURL("http://localhost:3000")
+createApp(config) → app.whenReady()
+  → utilityProcess.fork(serverProcess.js) → next({ dir, dev }) + http.createServer on 127.0.0.1
+    (prefers 3000, falls back to a free port; posts { type: 'ready', port })
+  → registerNextOP(mainWindow, { appOrigin, serverToken, capabilities, commands, ... })
+  → BrowserWindow.loadURL("http://127.0.0.1:<port>")
 ```
 
 Result: all Next.js features work — App Router, SSR, Server Components, API Routes, next/image
@@ -66,18 +69,26 @@ Result: all Next.js features work — App Router, SSR, Server Components, API Ro
 runtime profile among comparable frameworks. This weight is inherent to the design, not a bug.
 
 Renderer ↔ main communication:
-- `preload.ts` exposes `window.desktop` and `window.nextop` via `contextBridge`.
+- The library preload (`nextop-app/preload`) exposes `window.desktop` and `window.nextop` via `contextBridge`.
+- Server code (Server Actions, route handlers) reaches main via `nextop-app/server` (parentPort RPC).
 - `contextIsolation: true`, `nodeIntegration: false` (correct Electron security baseline).
 - `nextop-app/main` → `registerNextOP()` registers `ipcMain` handlers in the main process.
 
 ### Key Files
+- `packages/nextop-app/src/runtime/index.ts` — `createApp(config)`: windows, server process lifecycle, server RPC, plugins, deep links, updater.
+- `packages/nextop-app/src/runtime/serverProcess.ts` — utility-process entry that runs Next; `requestGuard.ts` — Host/token check (pure).
+- `packages/nextop-app/src/main/capabilities.ts` — channel → capability map, role checks (pure).
+- `packages/nextop-app/src/commands/{index,client}.ts` — `defineCommand`, `runCommand`, renderer client.
+- `packages/nextop-app/src/server/index.ts` — server-side `desktop.*`, `createServerCommandClient`, `openDatabase`.
+- `packages/nextop-app/src/preload/index.ts` — built-in preload (CommonJS build) with channel allowlists.
+- `packages/nextop-app/src/config/index.ts` — `defineConfig` / `definePlugin` and the config types.
 - `packages/nextop-app/src/main/index.ts` — `registerNextOP`: main-process IPC handlers, navigation guards, server-token header injection, security configuration (`NextOPOptions`).
 - `packages/nextop-app/src/main/security.ts` — pure (electron-free, unit-tested) helpers: origin checks, external-URL scheme allowlist, internal-window URL/option sanitizing, fs path resolution, menu template hydration.
 - `packages/nextop-app/src/main/jsonStore.ts` — serialized + atomic JSON store used by `useStore` / `useSecureStore`.
 - `packages/nextop-app/src/hooks/*` — renderer hooks; `hooks/desktop.ts` has `getDesktop()` / `getIpc()` and the menu click-id registry (`serializeMenu`).
 - `packages/nextop-app/src/types.ts` — global `window.desktop` / `window.nextop` typing (shipped; loaded by importing the package).
 - `packages/nextop-app/src/link/index.tsx` — `<Link>` component that opens external / internal windows.
-- `packages/nextop-app/bin/cli.js` — `nextop dev` / `nextop build`.
+- `packages/nextop-app/bin/cli.js` — `nextop dev` / `start` / `build` / `doctor` / `add`.
 - `packages/nextop-app/test/*.test.mjs` — `node:test` unit tests against `dist/` (run `npm run build` first).
 - `templates/default/{nextop.config.ts,electron/main.ts,electron/commands.ts,app/demo}` — the 2.0 template
   (1.x had `electron/{preload,startNext}.ts`; removed — the library ships both now).
@@ -90,22 +101,26 @@ npm run build          # build all workspaces
 npm run build-dev      # build create-nextop-app + nextop-app, npm link, link into test/
 
 # nextop-app package
-npm run build          # tsc -p tsconfig.build.json → dist/
+npm run build          # scripts/build.mjs: tsc (ESM lib) + tsc -p tsconfig.preload.json (CJS preload) → dist/
 npm test               # node --test (needs a fresh build)
+node e2e/run.mjs       # from the repo root: scaffold + launch Electron + CDP checks
 # prepublishOnly runs build + test automatically on `npm publish`
 
 # create-nextop-app package
 npm run build          # tsc → dist/
 
 # Inside a scaffolded app (test/ or a new project)
-npm run dev            # nextop dev  → compiles Electron + launches Next dev server in-process
+npm run dev            # nextop dev   → compile electron/ + launch; restarts on electron/ or config changes
+npm run start          # nextop start → production mode locally (NEXTOP_ENV=production)
 npm run build          # nextop build → next build + Electron compile + electron-builder package
+npm run doctor         # nextop doctor → environment / project checks
 ```
 
 ### Production build (`nextop build`)
 `bin/cli.js build`: compile Electron (`tsc`) → copy assets → `next build` → `electron-builder`
-(output in `release/`). Runtime model: `main.ts` runs the Next server **in-process** for both modes —
-dev (`dev=true`, `dir=cwd`) and production (`dev=false`, `dir=app.getAppPath()`). Packaging uses
+(output in `release/`, extra args pass through, size report at the end). Runtime model: the server
+process runs Next for both modes — dev (`dev=true`, `dir=cwd`) and production (`dev=false`,
+`dir=app.getAppPath()`). electron-builder **^26** is required (`electronFuses`). Packaging uses
 `asar: false` (Next cannot read its files from inside an asar archive); `electron` lives in
 `devDependencies` (electron-builder requirement); production `node_modules` (incl. `next`) ship
 automatically. `next.config.mjs` lives at the **project root** (not `app/`) and sets
@@ -163,12 +178,16 @@ type NextOPOptions = {
   confirmation dialog before running unless explicitly disabled.
 - Hook signature: `execute(command, args[])`; IPC payload is `{ command, args }`.
 
+2.0 adds to `NextOPOptions`: `capabilities` (per role), `permissions` (web permissions; default
+`clipboard-sanitized-write`, `fullscreen`), `commands`, `getWindowRole`, `extend(api)`. In 2.0 apps
+these are filled by `createApp` from `nextop.config.ts` (`security.*`), not written by hand.
+
 ### Template defaults (secure out of the box)
-`templates/default/electron/main.ts` starts the Next server first, then calls `registerNextOP` with:
-- `appOrigin: http://127.0.0.1:<port>`, `serverToken` (random per launch, also passed to `startNextServer`)
-- `preload` / `icon` (for internal windows and the tray)
-- `fs: { mode: 'allowed', allowedRoots: [app.getPath('userData')] }`
-- `shell: { mode: 'none', allowedCommands: [], requireConsent: true }`
+`templates/default/nextop.config.ts` → `createApp` starts the server, then calls `registerNextOP` with:
+- `appOrigin: http://127.0.0.1:<port>`, `serverToken` (random per launch, also sent to the server process)
+- the library preload / `icon` (for internal windows and the tray)
+- `fs: { mode: 'allowed', allowedRoots: ['userData'] }` (Electron path names are resolved)
+- `shell: { mode: 'none' }`, capabilities `main: '*'`, `internal`: window/clipboard/notification/dialog/external
 
 ### Exact origin & IPC sender validation
 - With `appOrigin`, a URL is trusted only if scheme + host + **port** match exactly. Without it the
@@ -194,28 +213,28 @@ type NextOPOptions = {
 
 ### Next.js backend runs on the user's machine
 A built NextOP app runs a **live Next.js server** (API routes, route handlers, Server Components,
-Server Actions, middleware all execute server-side, in the Electron main process on the end user's
+Server Actions, middleware all execute server-side, in the server utility process on the end user's
 machine). Security implications for app authors:
-- The server binds to **`127.0.0.1` only** (`startNext.ts`) — not the LAN. `loadURL` uses `127.0.0.1`
+- The server binds to **`127.0.0.1` only** (`serverProcess.ts`) — not the LAN. `loadURL` uses `127.0.0.1`
   to match (avoids IPv6/IPv4 mismatch). Do not change this to bind all interfaces.
 - **Never embed central/shared DB credentials** in app code or `.env` — the package ships readable
   (`asar: false`), so every client would hold the key. Talk to a remote API with per-user tokens
   instead; an embedded local DB (SQLite) for local data is fine.
-- Template `startNext.ts` rejects requests whose `Host` isn't `127.0.0.1:<port>`/`localhost:<port>`
+- `requestGuard.ts` rejects requests whose `Host` isn't `127.0.0.1:<port>`/`localhost:<port>`
   (DNS rebinding) and, with `{ token }`, requests without the `x-nextop-token` header (other local
   processes, CSRF). WebSocket upgrades (dev HMR) only get the Host check. App authors should still
   add user-level auth to sensitive route handlers.
 
 ### IPC channel allowlist
-`preload.ts` no longer forwards arbitrary channels. The generic `desktop.ipcRenderer` bridge
+`src/preload/index.ts` does not forward arbitrary channels. The generic `desktop.ipcRenderer` bridge
 validates every `invoke`/`send`/`on` against an allowlist of known NextOP channels; anything else is
 rejected. User-defined channels are allowed under the `app:` prefix convention. `on` returns an
 unsubscribe function. Keep new framework channels added to the corresponding allowlist array in
-`preload.ts`.
+`src/preload/index.ts`, and map them in `capabilityForChannel`.
 
-Note on the port: `startNextServer` now prefers 3000 and falls back to an OS-assigned free port on
+Note on the port: the server process prefers 3000 and falls back to an OS-assigned free port on
 `EADDRINUSE` (race-free — the server binds the port itself and returns the actual one via
-`nextServer.port`). The old hardcoded-3000 collision risk is resolved.
+the `ready` message). After a crash restart it reuses the same port so the origin stays valid.
 
 ## Known Code-Quality Bugs
 
@@ -234,7 +253,9 @@ Note on the port: `startNextServer` now prefers 3000 and falls back to an OS-ass
 - TypeScript ESM (`"type": "module"`); the library compiles to `dist/`, and `dist` is what ships.
 - Library source lives in `src/` — **do not edit `dist/` by hand**; edit `src/` and run `npm run build`.
 - `npm run build` wipes `dist/` first (clean build) so stale artifacts don't accumulate. Every `dist/`
-  file must have a `src/` counterpart; subpath exports in `package.json` (`.`, `./main`, `./link`,
-  `./virtual-list`) must point at real compiled output.
+  file must have a `src/` counterpart; subpath exports in `package.json` (`.`, `./main`, `./runtime`,
+  `./config`, `./commands`, `./commands/client`, `./server`, `./preload`, `./link`, `./title-bar`,
+  `./virtual-list`, `./testing`) must point at real compiled output.
+- Pure, electron-free logic goes in its own module so `test/*.test.mjs` can cover it.
 - Hooks degrade gracefully to `null`/no-op when `window.desktop` is absent (web compatibility) — keep this pattern.
 ```

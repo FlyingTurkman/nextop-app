@@ -8,12 +8,12 @@ CLI, every hook/component, the security model, and the IPC surface) lives here.
 
 - **Repository:** https://github.com/FlyingTurkman/nextop-app
 - **Packages:** `create-nextop-app` (scaffolder), `nextop-app` (runtime library + `nextop` CLI)
-- **Status:** `1.2.x` stable line · `2.0.0-canary` on the npm `next` tag (this chapter 0).
+- **Status:** `2.0.x` current (chapter 0) · `1.2.x` security fixes only.
 - **Platform focus:** Windows (PowerShell). macOS/Linux work but are less validated.
 
 ---
 
-## 0. NextOP 2.0 (canary)
+## 0. NextOP 2.0
 
 2.0 adds a framework-owned Electron layer on top of everything below. Chapters 1–13 still apply.
 The 1.x setup (`registerNextOP`, §6) remains supported for custom main processes. Upgrade guide:
