@@ -1,0 +1,135 @@
+/**
+ * `nextop.config.ts` — the single place an app describes itself. The Electron layer (window,
+ * preload, Next server process, security) lives in the framework; the app only configures it.
+ *
+ * ```ts
+ * import { defineConfig } from 'nextop-app/config'
+ * import { commands } from './electron/commands'
+ *
+ * export default defineConfig({
+ *   appName: 'My App',
+ *   window: { width: 1200, height: 800 },
+ *   security: { fs: { mode: 'allowed', allowedRoots: ['userData'] } },
+ *   commands,
+ * })
+ * ```
+ * Pure module: safe to import anywhere (no `electron` at runtime).
+ */
+import type { CommandRegistry } from "../commands/index.js"
+import type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
+import type { RuntimeContext } from "../runtime/types.js"
+
+export type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
+export type { RuntimeContext } from "../runtime/types.js"
+
+/** Cosmetic options of the main window. */
+export type WindowConfig = {
+    width?: number
+    height?: number
+    minWidth?: number
+    minHeight?: number
+    title?: string
+    backgroundColor?: string
+    /** `false` for a frameless window (pair with `<TitleBar>` from nextop-app/title-bar). */
+    frame?: boolean
+    /** macOS: 'hidden' / 'hiddenInset' keep traffic lights with a custom title bar. */
+    titleBarStyle?: "default" | "hidden" | "hiddenInset" | "customButtonsOnHover"
+    autoHideMenuBar?: boolean
+    /** Restore the last position/size/maximized state on launch. Default true. */
+    rememberState?: boolean
+}
+
+export type SplashConfig = {
+    /** Full HTML document for the splash window. Default: app name + spinner. */
+    html?: string
+    width?: number
+    height?: number
+}
+
+/** A path, or an Electron app path name resolved at runtime (e.g. "userData", "documents"). */
+export type RootPath = string
+
+export type SecurityConfig = {
+    fs?: {
+        /** Default 'allowed'. */
+        mode?: "all" | "allowed" | "none"
+        /** Absolute paths or Electron path names ("userData", "documents", …). Default ['userData']. */
+        allowedRoots?: RootPath[]
+    }
+    shell?: {
+        /** Default 'none'. */
+        mode?: "all" | "allowed" | "none"
+        allowedCommands?: string[]
+        /** Default true. */
+        requireConsent?: boolean
+    }
+    /** URL schemes openExternal may open. Default ['https:', 'http:', 'mailto:']. */
+    externalProtocols?: string[]
+    /** Chromium permissions granted to the app origin. Default ['clipboard-sanitized-write', 'fullscreen']. */
+    permissions?: string[]
+    /**
+     * API groups per window role. Default: main → '*', internal → window, clipboard, notification,
+     * dialog, external. Custom capabilities ("notes:write") gate commands that declare them.
+     */
+    capabilities?: CapabilityConfig
+}
+
+export type AutoUpdateConfig = {
+    /** Check once a few seconds after launch. Default true. */
+    checkOnStartup?: boolean
+    /** Download updates automatically. Default true. */
+    autoDownload?: boolean
+    /** Update channel (electron-updater `channel`, e.g. "beta"). */
+    channel?: string
+}
+
+/** A plugin bundles main-process commands, an optional setup hook, and the capabilities it needs. */
+export type NextOPPlugin = {
+    name: string
+    commands?: CommandRegistry
+    /**
+     * Capabilities the plugin's commands need. Plugins can't grant themselves anything: the app
+     * grants them in `security.capabilities`; NextOP warns at startup about missing grants.
+     */
+    requires?: Partial<Record<WindowRole, Capability[]>>
+    /** Runs once the main window and server are up. */
+    setup?: (ctx: RuntimeContext) => void | Promise<void>
+}
+
+export type NextOPConfig = {
+    /** Shown in the splash screen and as the default window title. */
+    appName?: string
+    /** Window/taskbar icon, relative to the project root (e.g. "electron/assets/icon.ico"). */
+    icon?: string
+    window?: WindowConfig
+    /** Splash window while the Next server starts. Default true (false in dev). */
+    splash?: boolean | SplashConfig
+    /** Prevent a second instance; focus the running one instead. Default true. */
+    singleInstance?: boolean
+    /** Custom URL schemes handled by the app (deep links), e.g. ["myapp"]. Read with useDeepLink(). */
+    protocols?: string[]
+    security?: SecurityConfig
+    /** Auto-update via electron-updater (install it in the app). Only active in packaged builds. */
+    autoUpdate?: boolean | AutoUpdateConfig
+    /** Typed commands callable from the renderer and the Next server. */
+    commands?: CommandRegistry
+    plugins?: NextOPPlugin[]
+    next?: {
+        /** Port tried first; falls back to a free port. Default 3000. */
+        preferredPort?: number
+        /** Restart the Next server process if it crashes (max 3 times per minute). Default true. */
+        restartOnCrash?: boolean
+    }
+    /** Runs after the main window loaded the app. */
+    onReady?: (ctx: RuntimeContext) => void | Promise<void>
+}
+
+/** Identity helper that gives `nextop.config.ts` full type checking. */
+export function defineConfig<const C extends NextOPConfig>(config: C): C {
+    return config
+}
+
+/** Identity helper for plugin authors. */
+export function definePlugin<const P extends NextOPPlugin>(plugin: P): P {
+    return plugin
+}

@@ -4,41 +4,76 @@
   "main": "dist/electron/main.js",
   "scripts": {
     "dev": "nextop dev",
-    "build": "nextop build"
+    "start": "nextop start",
+    "build": "nextop build",
+    "doctor": "nextop doctor"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "build": {
     "appId": "com.nextop.app",
+    "productName": "NextOP App",
     "asar": false,
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
+      "electron/assets/**/*",
       ".next/**/*",
       "!.next/cache/**/*",
       "!.next/dev/**/*",
       "public/**/*",
       "next.config.mjs",
       "package.json"
+    ],
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "grantFileProtocolExtraPrivileges": false
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "hardenedRuntime": true
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development"
+    },
+    "publish": [
+      {
+        "provider": "github"
+      }
     ]
   },
   "dependencies": {
     "next": "^16.3.1",
-    "nextop-app": "^1.2.0",
+    "nextop-app": "^2.0.0",
     "react": "^19.2.3",
-    "react-dom": "^19.2.3"
+    "react-dom": "^19.2.3",
+    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.18",
     "@types/node": "^25.0.3",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
-    "cpx": "^1.5.0",
     "electron": "^39.2.7",
-    "electron-builder": "^25.1.8",
+    "electron-builder": "^26.18.0",
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.18",
     "typescript": "^5.9.3"

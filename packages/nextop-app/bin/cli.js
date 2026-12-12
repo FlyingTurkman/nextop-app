@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn, execSync } from 'child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, watch as watch_, writeFileSync } from 'fs'
 import { createRequire } from 'module'
 import path from 'path'
 
@@ -70,15 +70,10 @@ function stopPreviousDevInstance(root) {
 }
 
 
-/** Compiles the Electron layer (tsc) and copies assets to dist. Shared step for dev and build. */
+/** Compiles the Electron layer (tsc) and copies assets to dist. Shared by dev, start and build. */
 function compileElectron(root) {
-  console.log("Compiling Electron (tsc)...")
-
-  // Newest scaffolds ship electron/tsconfig.json — living inside electron/ lets editors
-  // auto-discover it for files in that folder (a root-level tsconfig.electron.json isn't
-  // picked up by editor tooling, which otherwise treats every electron/*.ts file as an
-  // orphan with inferred compiler options). Older scaffolds fall back to a root-level
-  // tsconfig.electron.json, and the oldest to the original combined tsconfig.json.
+  // Newest scaffolds ship electron/tsconfig.json (editors discover it for files in electron/).
+  // Older scaffolds fall back to a root-level tsconfig.electron.json, the oldest to tsconfig.json.
   const electronConfig = existsSync(path.join(root, 'electron', 'tsconfig.json'))
     ? 'electron/tsconfig.json'
     : existsSync(path.join(root, 'tsconfig.electron.json'))
@@ -86,82 +81,274 @@ function compileElectron(root) {
       : 'tsconfig.json'
   execSync(`npx tsc -p ${electronConfig}`, { cwd: root, stdio: 'inherit' })
 
-  console.log("Copying assets...")
-  execSync('npx cpx "electron/assets/**/*" dist/electron/assets', { cwd: root, stdio: 'inherit' })
+  // 1.x scaffolds load icons from dist/electron/assets; 2.x reads them from electron/assets directly.
+  const assets = path.join(root, 'electron', 'assets')
+  if (existsSync(assets)) {
+    cpSync(assets, path.join(root, 'dist', 'electron', 'assets'), { recursive: true })
+  }
+}
+
+const log = (message) => console.log(`\x1b[36m[nextop]\x1b[0m ${message}`)
+
+function spawnElectron(root, env) {
+  const electronBinary = resolveElectronBinary(root)
+  const child = electronBinary
+    ? spawn(electronBinary, ['.'], { cwd: root, stdio: 'inherit', env })
+    : spawn('npx', ['electron', '.'], { cwd: root, stdio: 'inherit', shell: true, env })
+  if (electronBinary && child.pid) writeDevPid(root, child.pid)
+  return child
+}
+
+function killTree(child) {
+  if (!child || child.exitCode !== null) return
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      execSync(`taskkill /F /T /PID ${child.pid}`, { stdio: 'ignore' })
+    } else {
+      child.kill('SIGTERM')
+    }
+  } catch {
+    // already gone
+  }
+}
+
+/**
+ * Runs Electron; with `watch`, recompiles and restarts it when electron/ or nextop.config.ts change
+ * (the Next side already has HMR). Exits when the user closes the app.
+ */
+function runElectron(root, env, { watch }) {
+  let current = null
+  let restarting = false
+
+  const launch = () => {
+    current = spawnElectron(root, env)
+    current.on('close', (code) => {
+      clearDevPid(root)
+      if (restarting) {
+        restarting = false
+        launch()
+        return
+      }
+      log(`Electron closed (code ${code}).`)
+      process.exit(code ?? 0)
+    })
+  }
+  launch()
+
+  const stop = () => { restarting = false; killTree(current) }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+
+  if (!watch) return
+
+  let timer = null
+  const onChange = (file) => {
+    if (file && /(^|[\\/])(node_modules|dist)([\\/]|$)/.test(String(file))) return
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      log('Electron layer changed — recompiling…')
+      try {
+        compileElectron(root)
+      } catch {
+        log('Compile failed; keeping the running app. Fix the error and save again.')
+        return
+      }
+      log('Restarting Electron…')
+      restarting = true
+      killTree(current)
+    }, 300)
+  }
+
+  const electronDir = path.join(root, 'electron')
+  if (existsSync(electronDir)) {
+    try {
+      watch_(electronDir, { recursive: true }, (_event, file) => onChange(file))
+    } catch {
+      watch_(electronDir, (_event, file) => onChange(file))
+    }
+  }
+  for (const name of ['nextop.config.ts', 'nextop.config.mjs', 'nextop.config.js']) {
+    const file = path.join(root, name)
+    if (existsSync(file)) watch_(file, () => onChange(name))
+  }
+}
+
+function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB']
+  let i = 0
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++ }
+  return `${bytes.toFixed(i ? 1 : 0)} ${units[i]}`
+}
+
+function dirSize(dir) {
+  let total = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) total += dirSize(full)
+    else if (entry.isFile()) total += statSync(full).size
+  }
+  return total
+}
+
+/** Prints the size of every artifact electron-builder produced. */
+function printSizeReport(root) {
+  const release = path.join(root, 'release')
+  if (!existsSync(release)) return
+  console.log('\nBuild output size:')
+  for (const entry of readdirSync(release, { withFileTypes: true })) {
+    const full = path.join(release, entry.name)
+    const size = entry.isDirectory() ? dirSize(full) : statSync(full).size
+    if (entry.isDirectory() || /\.(exe|dmg|zip|AppImage|deb|rpm|msi|snap|pkg|7z|blockmap)$/i.test(entry.name)) {
+      console.log(`  ${entry.name.padEnd(48)} ${formatBytes(size).padStart(10)}`)
+    }
+  }
+}
+
+function readJson(file) {
+  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
+}
+
+function installedVersion(root, name) {
+  try {
+    const pkgPath = createRequire(path.join(root, 'package.json')).resolve(`${name}/package.json`)
+    return readJson(pkgPath)?.version ?? null
+  } catch {
+    return null
+  }
+}
+
+/** `nextop doctor`: environment and project checks. Returns the number of failures. */
+function doctor(root) {
+  let failures = 0
+  const ok = (msg) => console.log(`  \x1b[32m✔\x1b[0m ${msg}`)
+  const warn = (msg) => console.log(`  \x1b[33m!\x1b[0m ${msg}`)
+  const fail = (msg) => { failures++; console.log(`  \x1b[31m✖\x1b[0m ${msg}`) }
+
+  console.log('NextOP doctor\n')
+  const [major, minor] = process.versions.node.split('.').map(Number)
+  if (major > 18 || (major === 18 && minor >= 17)) ok(`Node.js ${process.versions.node}`)
+  else fail(`Node.js ${process.versions.node} — 18.17 or newer is required`)
+
+  const pkg = readJson(path.join(root, 'package.json'))
+  if (!pkg) { fail('No package.json in this directory — run inside a NextOP project'); return failures }
+  ok(`Project: ${pkg.name ?? '(unnamed)'}`)
+
+  for (const [name, required] of [['nextop-app', true], ['next', true], ['electron', true], ['react', true], ['electron-builder', false], ['electron-updater', false]]) {
+    const version = installedVersion(root, name)
+    if (version) ok(`${name} ${version}`)
+    else if (required) fail(`${name} is not installed (npm install)`)
+    else warn(`${name} not installed${name === 'electron-updater' ? ' (only needed for autoUpdate)' : ' (needed for nextop build)'}`)
+  }
+  if (resolveElectronBinary(root)) ok('Electron binary downloaded')
+  else fail('Electron binary missing — reinstall electron (npm i -D electron)')
+
+  if (existsSync(path.join(root, 'nextop.config.ts')) || existsSync(path.join(root, 'nextop.config.mjs'))) ok('nextop.config found')
+  else warn('No nextop.config.ts — 1.x layout (electron/main.ts + registerNextOP). See MIGRATION.md for 2.0')
+
+  if (existsSync(path.join(root, 'electron', 'tsconfig.json'))) ok('electron/tsconfig.json')
+  else warn('electron/tsconfig.json missing — falling back to tsconfig.electron.json / tsconfig.json')
+
+  if (pkg.main && /dist[\\/]electron[\\/]main\.js$/.test(pkg.main)) ok(`main: ${pkg.main}`)
+  else warn(`package.json "main" is "${pkg.main ?? ''}" — expected "dist/electron/main.js"`)
+
+  if (pkg.dependencies?.electron) fail('electron is in dependencies — electron-builder requires it in devDependencies')
+
+  if (process.platform === 'win32') {
+    try {
+      const out = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock" /v AllowDevelopmentWithoutDevLicense',
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      if (/0x1/.test(out)) ok('Windows Developer Mode is on (needed by electron-builder code-sign tooling)')
+      else warn('Windows Developer Mode is off — `nextop build` may fail extracting winCodeSign (enable it or run as Administrator)')
+    } catch {
+      warn('Windows Developer Mode is off — `nextop build` may fail extracting winCodeSign (enable it or run as Administrator)')
+    }
+  }
+
+  console.log(failures ? `\n${failures} problem(s) found.` : '\nAll good.')
+  return failures
 }
 
 
 async function run() {
   const command = process.argv[2]
+  const args = process.argv.slice(3)
   const root = process.cwd()
 
   if (command === 'dev') {
-    console.log('NextOP dev starting...')
-
-    // Stop only the Electron instance a previous `nextop dev` of THIS project left running
-    // (never every electron.exe on the machine).
+    log('Starting dev…')
+    // Stop only the Electron instance a previous `nextop dev` of THIS project left running.
     stopPreviousDevInstance(root)
-
     try {
       compileElectron(root)
-      console.log("Build completed.")
-    } catch (error) {
-      console.error("An error has occured while building!")
+    } catch {
+      console.error('Compiling the Electron layer failed.')
       process.exit(1)
     }
+    runElectron(root, devEnv(), { watch: !args.includes('--no-watch') })
+    return
+  }
 
-    console.log("NextOP starting...")
-    const electronBinary = resolveElectronBinary(root)
-    const electron = electronBinary
-      ? spawn(electronBinary, ['.'], { cwd: root, stdio: 'inherit', env: devEnv() })
-      : spawn('npx', ['electron', '.'], { cwd: root, stdio: 'inherit', shell: true, env: devEnv() })
-
-    if (electronBinary && electron.pid) {
-      writeDevPid(root, electron.pid)
+  if (command === 'start') {
+    // Production mode without packaging: next build + run the app like the packaged one would.
+    log('Building for a local production run…')
+    try {
+      compileElectron(root)
+      execSync('npx next build', { cwd: root, stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
+    } catch (error) {
+      console.error('Build failed.', error?.message ?? '')
+      process.exit(1)
     }
-
-    const forward = (signal) => () => { if (!electron.killed) electron.kill(signal) }
-    process.on('SIGINT', forward('SIGINT'))
-    process.on('SIGTERM', forward('SIGTERM'))
-
-    electron.on('close', (code) => {
-      clearDevPid(root)
-      console.log(`Electron closed by code: ${code}.`)
-      process.exit(code ?? 0)
-    })
-
+    runElectron(root, { ...process.env, NODE_ENV: 'production', NEXTOP_ENV: 'production', NEXTOP_RUNTIME: 'true' }, { watch: false })
     return
   }
 
   if (command === 'build') {
-    console.log('NextOP production build starting...')
-
+    log('Production build starting…')
     try {
-      // 1) Compile Electron main/preload + copy assets.
       compileElectron(root)
-
-      // 2) Build Next.js for production (the packaged app runs this with dev:false).
-      console.log("Building Next.js (next build)...")
-      execSync('npx next build', {
-        cwd: root,
-        stdio: 'inherit',
-        env: { ...process.env, NODE_ENV: 'production' }
-      })
-
-      // 3) Produce a distributable package with electron-builder.
-      console.log("Packaging with electron-builder...")
-      execSync('npx electron-builder', { cwd: root, stdio: 'inherit' })
-
-      console.log("Build completed. Output: 'release/' directory.")
+      log('Building Next.js (next build)…')
+      execSync('npx next build', { cwd: root, stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
+      // Extra args go to electron-builder, e.g. `nextop build --win --mac --linux` or `--publish always`.
+      log(`Packaging with electron-builder${args.length ? ` (${args.join(' ')})` : ''}…`)
+      execSync(['npx', 'electron-builder', ...args].join(' '), { cwd: root, stdio: 'inherit' })
+      printSizeReport(root)
+      log("Build completed. Output: 'release/'.")
     } catch (error) {
-      console.error("An error has occured during build!", error?.message ?? error)
+      console.error('Build failed.', error?.message ?? error)
       process.exit(1)
     }
-
     return
   }
 
-  console.error(`Unknown command: ${command ?? '(none)'}. Use "nextop dev" or "nextop build".`)
+  if (command === 'doctor') {
+    process.exit(doctor(root) ? 1 : 0)
+  }
+
+  if (command === 'add') {
+    const name = args[0]
+    if (!name || !/^(@[\w.-]+\/)?[\w.-]+$/.test(name)) {
+      console.error('Usage: nextop add <plugin-package>   (e.g. nextop add nextop-plugin-sqlite)')
+      process.exit(1)
+    }
+    execSync(`npm install ${name}`, { cwd: root, stdio: 'inherit' })
+    console.log(`\nInstalled ${name}. Register it in nextop.config.ts:\n
+  import plugin from '${name}'
+  export default defineConfig({
+    plugins: [plugin()],
+    // grant what it needs (see its README), e.g.
+    // security: { capabilities: { main: '*' } },
+  })\n`)
+    return
+  }
+
+  console.error(`Unknown command: ${command ?? '(none)'}.
+
+Usage:
+  nextop dev [--no-watch]   Run in development (Next HMR + Electron restart on change)
+  nextop start              next build + run the app in production mode, without packaging
+  nextop build [args]       Package with electron-builder (args passed through, e.g. --win --mac)
+  nextop doctor             Check the environment and project
+  nextop add <package>      Install a NextOP plugin`)
   process.exit(1)
 }
 

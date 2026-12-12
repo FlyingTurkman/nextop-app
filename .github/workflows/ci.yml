@@ -2,15 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "v*"]
   pull_request:
 
 jobs:
   nextop-app:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node: [20, 22]
     defaults:
       run:
@@ -40,3 +41,30 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm pack --dry-run
+
+  # Scaffolds the template with the freshly packed library, starts the real app (Electron + Next
+  # in a utility process) and drives it over the DevTools protocol: commands, Server Action
+  # bridge, capabilities, server token, navigation guards, …
+  e2e:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: packages/nextop-app
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      - name: e2e (Windows)
+        if: runner.os == 'Windows'
+        run: node e2e/run.mjs
+      - name: e2e (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb libgbm1 libnss3 libasound2t64
+          xvfb-run --auto-servernum node e2e/run.mjs

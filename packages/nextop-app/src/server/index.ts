@@ -1,0 +1,171 @@
+/**
+ * Native access from the Next.js server (Server Actions, Route Handlers, Server Components).
+ *
+ * In NextOP 2 the Next server runs in its own Electron utility process. Node APIs (fs, node:sqlite,
+ * child_process, …) work there directly. Electron-only APIs (dialogs, clipboard, notifications,
+ * commands defined in the Electron layer) are reached through `desktop` / the server command
+ * client, which talk to the main process over the utility-process port.
+ *
+ * Every function throws outside a NextOP server process (e.g. plain `next dev` in a browser), so
+ * check `isNextOPServer()` if the same code also runs on the web.
+ */
+import type { CommandClient, CommandRegistry, StandardSchemaV1, InferSchemaOutput } from "../commands/index.js"
+import { validateWithSchema } from "../commands/index.js"
+
+export { validateWithSchema as validate } from "../commands/index.js"
+export type { StandardSchemaV1 } from "../commands/index.js"
+
+type PortMessage = { data: any }
+type ParentPort = {
+    postMessage: (message: unknown) => void
+    on: (event: "message", listener: (message: PortMessage) => void) => void
+}
+
+type RpcState = {
+    nextId: number
+    pending: Map<number, { resolve: (value: unknown) => void, reject: (error: Error) => void }>
+    listening: boolean
+}
+
+/** Shared across every bundle the server code ends up in (Next bundles routes separately). */
+const STATE_KEY = Symbol.for("nextop.server.rpc")
+
+function getParentPort(): ParentPort | null {
+    if (typeof process === "undefined" || process.env.NEXTOP_SERVER !== "1") return null
+    return ((process as unknown as { parentPort?: ParentPort }).parentPort) ?? null
+}
+
+/** Is this code running inside NextOP's Next server process? */
+export function isNextOPServer(): boolean {
+    return getParentPort() !== null
+}
+
+function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+    const port = getParentPort()
+    if (!port) {
+        return Promise.reject(new Error("NextOP: Desktop APIs are only available inside the NextOP server process."))
+    }
+    const globalState = globalThis as unknown as Record<symbol, RpcState | undefined>
+    const state = globalState[STATE_KEY] ??= { nextId: 0, pending: new Map(), listening: false }
+
+    if (!state.listening) {
+        state.listening = true
+        port.on("message", ({ data }) => {
+            if (data?.type !== "rpc-result") return
+            const pending = state.pending.get(data.id)
+            if (!pending) return
+            state.pending.delete(data.id)
+            if (data.ok) pending.resolve(data.value)
+            else pending.reject(new Error(String(data.error)))
+        })
+    }
+
+    const id = ++state.nextId
+    return new Promise<T>((resolve, reject) => {
+        state.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
+        port.postMessage({ type: "rpc", id, method, args })
+    })
+}
+
+export type ServerDialogFilter = { name: string; extensions: string[] }
+
+/** Electron APIs callable from the Next server. All calls go to the main process. */
+export const desktop = {
+    app: {
+        getVersion: () => rpc<string>("app.getVersion"),
+        /** Electron `app.getPath` (e.g. "userData", "documents", "downloads"). */
+        getPath: (name: "home" | "appData" | "userData" | "temp" | "desktop" | "documents" | "downloads" | "music" | "pictures" | "videos" | "logs") =>
+            rpc<string>("app.getPath", name),
+    },
+    clipboard: {
+        readText: () => rpc<string>("clipboard.readText"),
+        writeText: (text: string) => rpc<void>("clipboard.writeText", text),
+    },
+    notification: {
+        show: (options: { title: string; body: string }) => rpc<void>("notification.show", options),
+    },
+    dialog: {
+        showOpenDialog: (options?: { title?: string; defaultPath?: string; filters?: ServerDialogFilter[]; properties?: string[] }) =>
+            rpc<string[] | null>("dialog.showOpenDialog", options),
+        showSaveDialog: (options?: { title?: string; defaultPath?: string; filters?: ServerDialogFilter[] }) =>
+            rpc<string | null>("dialog.showSaveDialog", options),
+        showMessageBox: (options: { message: string; detail?: string; type?: "none" | "info" | "error" | "question" | "warning"; buttons?: string[] }) =>
+            rpc<{ response: number }>("dialog.showMessageBox", options),
+    },
+    shell: {
+        /** Subject to the app's `externalProtocols` allowlist. */
+        openExternal: (url: string) => rpc<void>("shell.openExternal", url),
+    },
+    window: {
+        /** Restores and focuses the main window. */
+        focusMain: () => rpc<void>("window.focusMain"),
+    },
+}
+
+/**
+ * Typed client for the app's commands, usable from Server Actions / Route Handlers.
+ * Commands run in the main process with `caller: "server"` (no `emit` streaming).
+ */
+export function createServerCommandClient<R extends CommandRegistry>(): CommandClient<R> {
+    return new Proxy({} as CommandClient<R>, {
+        get(_target, name) {
+            if (typeof name !== "string" || name === "then") return undefined
+            const call = (input?: unknown) => rpc("command", name, input)
+            call.stream = (input: unknown) => rpc("command", name, input)
+            return call
+        },
+    })
+}
+
+/** Minimal shape of node:sqlite's DatabaseSync (kept local so no @types/node version is required). */
+export type SqliteDatabase = {
+    exec: (sql: string) => void
+    prepare: (sql: string) => {
+        run: (...params: unknown[]) => { changes: number | bigint; lastInsertRowid: number | bigint }
+        get: (...params: unknown[]) => unknown
+        all: (...params: unknown[]) => unknown[]
+    }
+    close: () => void
+}
+
+const databases = new Map<string, SqliteDatabase>()
+
+/**
+ * Opens (or reuses) a SQLite database in the app's userData folder using Node's built-in
+ * `node:sqlite` — no native module, so no electron-rebuild step. Server-side only.
+ *
+ * ```ts
+ * const db = openDatabase('notes.db')
+ * db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)')
+ * db.prepare('INSERT INTO notes (body) VALUES (?)').run(body)
+ * ```
+ */
+export function openDatabase(fileName = "app.db"): SqliteDatabase {
+    const userData = process.env.NEXTOP_USER_DATA
+    if (!isNextOPServer() || !userData) {
+        throw new Error("NextOP: openDatabase is only available inside the NextOP server process.")
+    }
+    if (!/^[\w.-]+$/.test(fileName)) {
+        throw new Error(`NextOP: Invalid database file name "${fileName}" (letters, digits, "._-" only).`)
+    }
+    const cached = databases.get(fileName)
+    if (cached) return cached
+
+    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule
+    const sqlite = getBuiltin?.("node:sqlite")
+    if (!sqlite?.DatabaseSync) {
+        throw new Error("NextOP: node:sqlite is not available in this Electron/Node version.")
+    }
+    const separator = userData.includes("\\") ? "\\" : "/"
+    const db: SqliteDatabase = new sqlite.DatabaseSync(`${userData}${separator}${fileName}`)
+    databases.set(fileName, db)
+    return db
+}
+
+/**
+ * Validates Server Action input with any Standard Schema (zod, valibot, …).
+ * `const data = await parseInput(schema, formDataOrObject)` — throws with readable issues.
+ */
+export function parseInput<S extends StandardSchemaV1>(schema: S, value: unknown): Promise<InferSchemaOutput<S>> {
+    return validateWithSchema(schema, value)
+}
