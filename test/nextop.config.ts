@@ -24,6 +24,10 @@ export default defineConfig({
     // Never shown in production. false to hide, or { position, build: false, buildTarget: "installer" }.
     devIndicator: true,
 
+    // Application menu: File, Edit, View, Window. Reload/DevTools only in dev. Add Help links with
+    // { help: [{ label: "Documentation", url: "https://…" }] }, or false for no menu.
+    menu: true,
+
     // Custom URL scheme(s) for deep links, read with useDeepLink():
     // protocols: ["myapp"],
 

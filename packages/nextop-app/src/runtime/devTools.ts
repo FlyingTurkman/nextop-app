@@ -80,8 +80,11 @@ export function createDevTools(options: DevToolsOptions) {
     const watch = (contents: WebContents) => {
         if (watched.has(contents)) return
         watched.add(contents)
-        contents.on("console-message", (event: any, legacyLevel?: number, legacyMessage?: string, legacyLine?: number, legacySource?: string) => {
-            // Electron ≥ 35 puts the details on the event; older versions pass them as arguments.
+        // One declared parameter: Electron ≥ 35 passes the legacy positional arguments (and prints a
+        // deprecation warning) only to listeners that declare more. Older versions still pass them,
+        // so they are read from `arguments`.
+        contents.on("console-message", function (event: any) {
+            const [, legacyLevel, legacyMessage, legacyLine, legacySource] = arguments as unknown as [unknown, number?, string?, number?, string?]
             const level = event?.level ?? ["verbose", "info", "warning", "error"][legacyLevel ?? 1]
             if (level !== "warning" && level !== "error") return
             const url = contents.getURL()

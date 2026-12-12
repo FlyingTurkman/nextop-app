@@ -13,8 +13,8 @@
  * registerNextOP with the configured security, commands, plugins, auto-update.
  */
 import {
-    app, BrowserWindow, Notification, clipboard, dialog, screen, shell, utilityProcess, webContents,
-    type BrowserWindowConstructorOptions, type WebContents,
+    app, BrowserWindow, Menu, Notification, clipboard, dialog, screen, shell, utilityProcess, webContents,
+    type BrowserWindowConstructorOptions, type MenuItemConstructorOptions, type WebContents,
 } from "electron"
 import { spawn } from "child_process"
 import { randomBytes } from "crypto"
@@ -34,6 +34,8 @@ import {
     type DevBuilder, type DevLog, type DevSettingsStore,
 } from "./devIndicator.js"
 import { createDevTools, type DevTools } from "./devTools.js"
+import { buildAppMenuTemplate, resolveMenuConfig } from "./appMenu.js"
+import { DEFAULT_EXTERNAL_PROTOCOLS, isAllowedExternalUrl } from "../main/security.js"
 
 export type { RuntimeContext } from "./types.js"
 export type { NextOPConfig } from "../config/index.js"
@@ -241,6 +243,17 @@ export function createApp(config: NextOPConfig): void {
     })
 
     app.whenReady().then(async () => {
+        // Application menu: NextOP's default instead of Electron's (see runtime/appMenu.ts).
+        const externalProtocols = config.security?.externalProtocols ?? DEFAULT_EXTERNAL_PROTOCOLS
+        const allowedUrl = (url: string) => isAllowedExternalUrl(url, externalProtocols)
+        const menuTemplate = buildAppMenuTemplate({
+            appName,
+            platform: process.platform,
+            menu: resolveMenuConfig(config.menu, dev, allowedUrl),
+            openUrl: (url) => { if (allowedUrl(url)) void shell.openExternal(url) },
+        })
+        Menu.setApplicationMenu(menuTemplate ? Menu.buildFromTemplate(menuTemplate as MenuItemConstructorOptions[]) : null)
+
         const updater = createUpdater(autoUpdateConfig)
         const userData = app.getPath("userData")
         if (devIndicator) devSettings = createDevSettingsStore(path.join(userData, "nextop-dev-indicator.json"), devIndicator)
@@ -248,6 +261,10 @@ export function createApp(config: NextOPConfig): void {
         // Stats requests to the server process (dev indicator → Tools → Processes).
         let statsId = 0
         const statsWaiters = new Map<number, (stats: { pid: number, rssKB: number, cpu: number } | null) => void>()
+        // Windows whose call log is dropped when they close. Tracked here, not via devLog: the log
+        // skips the indicator's own channels and forgets a window on Clear, so asking it would add a
+        // "destroyed" listener on every poll of the panel.
+        const loggedWindows = new WeakSet<WebContents>()
         const devTools: DevTools | null = devIndicator ? createDevTools({
             userData,
             protocols,
@@ -362,7 +379,11 @@ export function createApp(config: NextOPConfig): void {
                 ...(devTools ? { onPermissionRequest: (request) => devTools.permissions.record(request) } : {}),
                 ...(devLog ? {
                     onIpcCall: ({ sender, ...call }) => {
-                        if (!devLog.hasWindow(sender.id)) sender.once("destroyed", () => devLog.forget(sender.id))
+                        if (!loggedWindows.has(sender)) {
+                            loggedWindows.add(sender)
+                            const id = sender.id
+                            sender.once("destroyed", () => devLog.forget(id))
+                        }
                         devLog.push(sender.id, { at: Date.now(), ...call })
                     },
                 } : {}),

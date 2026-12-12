@@ -55,6 +55,8 @@ Route Handler), unless NextOP's defaults make them exploitable beyond what the a
 - Pages get a nonce-based Content Security Policy (`proxy.ts`), so injected markup can't run script.
 - Web permissions are denied unless configured. `openExternal` only allows `https:`, `http:` and
   `mailto:` by default.
+- The default application menu has no Reload / DevTools items or shortcuts outside `nextop dev`
+  (Electron's default menu kept them in packaged apps).
 - Packaged apps disable the `RunAsNode`, `NODE_OPTIONS` and inspector fuses, load only from
   `app.asar`, and validate the asar's integrity at startup.
 

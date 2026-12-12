@@ -53,6 +53,8 @@ Both packages are at `2.1.0` (see `CHANGELOG.md`; upgrading: `MIGRATION.md`). Th
   `e2e/checks.mjs` (28 CDP checks, Node built-ins only); `--packaged` runs them against
   `nextop build --dir`. CI: dev e2e on Windows/macOS/Linux, packaged e2e on pushes/weekly.
 - **Docs samples:** `docs/examples/*` are the code blocks of DOCS.md, type-checked in CI (`docs-examples` job).
+- **App menu (2.1):** `menu` config → `src/runtime/appMenu.ts` (pure) replaces Electron's default
+  menu (no electronjs.org Help links; Reload/DevTools only in dev unless `menu.devTools`).
 - Planned for 2.2: named windows, SQLite migrations, logging/crash reports.
 
 ## Monorepo Layout

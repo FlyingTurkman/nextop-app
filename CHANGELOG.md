@@ -56,7 +56,16 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
 - Template: `devIndicators: false` in `next.config.mjs` (Next's badge sat in the same corner).
 - `registerNextOP` option `onIpcCall` reports every IPC message on a NextOP channel.
 
+### Application menu
+- **`menu`** in `nextop.config.ts` (default on): NextOP's own application menu replaces Electron's
+  default, whose Help menu linked to electronjs.org (Learn More, Documentation, Community
+  Discussions, Search Issues) and whose View menu kept Reload and Toggle DevTools in packaged apps.
+  File, Edit, View, Window; Reload / DevTools only in dev (`menu.devTools`); a Help menu from
+  `menu.help` links (opened in the browser, `externalProtocols` apply); `menu: false` for none.
+
 ### Fixes
+- Dev indicator: no more `MaxListenersExceededWarning` (a `destroyed` listener was added on every
+  poll of the panel) and no `console-message` deprecation warning on Electron ≥ 35.
 - Windows: `nextop dev` / `start` output keeps its Unicode characters (✓, ⚠ showed as "Ô£ô" in
   the console's OEM code page); Electron's output now goes through the CLI's Node process.
 - Windows dev: no more empty terminal window next to the app. Electron's processes have no console,

@@ -227,6 +227,7 @@ export default defineConfig({
 | `window` | `{ width, height, minWidth, minHeight, title, backgroundColor, frame, titleBarStyle, autoHideMenuBar, rememberState }` | 1200×800, `rememberState: true` | Main window. |
 | `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. §6.1 |
 | `devIndicator` | `boolean \| { position, build, buildTarget, devtoolsMode }` | `true` (dev only) | NextOP's badge under `nextop dev`. §6.2 |
+| `menu` | `boolean \| { help, devTools }` | `true` | The application menu. §6.3 |
 | `singleInstance` | `boolean` | `true` | A second launch focuses the running app (and forwards deep links). |
 | `protocols` | `string[]` | `[]` | Deep-link schemes → `useDeepLink`. |
 | `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. §14.4 |
@@ -346,6 +347,39 @@ and pages can't call its `nextop:dev:*` channels.
 
 The template turns Next's own badge off in `next.config.mjs` (`devIndicators: false`) so the two
 don't overlap in the same corner. Build and runtime errors still open Next's error overlay.
+
+### 6.3 Application menu
+
+NextOP sets its own application menu instead of Electron's default, whose Help menu links to
+electronjs.org and whose View menu keeps Reload and DevTools in packaged apps:
+
+| Menu | Items |
+|---|---|
+| *App name* (macOS) | About, Services, Hide, Hide Others, Show All, Quit |
+| File | Quit (Windows/Linux) · Close Window (macOS) |
+| Edit | Undo, Redo, Cut, Copy, Paste, Delete, Select All |
+| View | Reload, Force Reload, Toggle DevTools (dev only) · zoom · full screen |
+| Window | Minimize, Close (Windows/Linux) · Minimize, Zoom, Bring All to Front (macOS) |
+| Help | Your `help` links; under `nextop dev` also NextOP Documentation / GitHub / Report an Issue (never in packaged apps) |
+
+```ts
+export default defineConfig({
+    menu: {
+        help: [
+            { label: "Documentation", url: "https://example.com/docs" },
+            { label: "Report an issue", url: "https://github.com/me/app/issues" },
+        ],
+        // devTools: true,     // Reload / DevTools in production too (default: dev only)
+    },
+    // menu: false,          // no menu bar (macOS keeps the app and Edit menus for Cmd+Q and copy/paste)
+})
+```
+
+- Help links open in the system browser and must use a scheme from `security.externalProtocols`;
+  others are dropped.
+- With `devTools` off, the Reload / DevTools shortcuts (Ctrl+R, Ctrl+Shift+I) don't work either.
+  The dev indicator's DevTools button is unaffected.
+- Pages can still replace the menu at runtime with `useMenu().setMenu()` (capability `menu`).
 
 ---
 

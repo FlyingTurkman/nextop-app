@@ -19,9 +19,11 @@ import type { CommandRegistry } from "../commands/index.js"
 import type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
 import type { RuntimeContext } from "../runtime/types.js"
 import type { CspConfig } from "../proxy/csp.js"
+import type { MenuConfig } from "../runtime/appMenu.js"
 
 export type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
 export type { CspConfig } from "../proxy/csp.js"
+export type { MenuConfig, MenuHelpLink } from "../runtime/appMenu.js"
 export type { RuntimeContext } from "../runtime/types.js"
 
 /** Cosmetic options of the main window. */
@@ -137,6 +139,13 @@ export type NextOPConfig = {
      * Default true. Pair it with `devIndicators: false` in next.config so Next's badge doesn't overlap.
      */
     devIndicator?: boolean | DevIndicatorConfig
+    /**
+     * The application menu (replaces Electron's default, whose Help menu links to electronjs.org):
+     * File, Edit, View, Window, and Help when `help` links are given. Reload / DevTools only in dev
+     * unless `devTools` says otherwise. `false` removes the menu (macOS keeps the app and Edit menus).
+     * `useMenu().setMenu()` still replaces it at runtime. Default true.
+     */
+    menu?: boolean | MenuConfig
     /** Prevent a second instance; focus the running one instead. Default true. */
     singleInstance?: boolean
     /** Custom URL schemes handled by the app (deep links), e.g. ["myapp"]. Read with useDeepLink(). */
