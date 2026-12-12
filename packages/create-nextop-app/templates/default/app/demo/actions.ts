@@ -1,7 +1,7 @@
 'use server'
 
 import { z } from 'zod'
-import { createServerCommandClient, desktop, getRequestWindowId, isNextOPServer, parseInput } from 'nextop-app/server'
+import { createServerCommandClient, desktop, getRequestWindowId, isNextOPServer, openDatabase, parseInput } from 'nextop-app/server'
 import type { commands } from '@/electron/commands'
 
 const api = createServerCommandClient<typeof commands>()
@@ -26,4 +26,15 @@ export async function serverGreet(formData: FormData) {
         // e.g. called from an internal window, which lacks the "commands" capability.
         return { message: `✖ ${error instanceof Error ? error.message : String(error)}` }
     }
+}
+
+/** Writes to and reads from the "notes" database declared in nextop.config.ts (node:sqlite). */
+export async function saveNote(formData: FormData) {
+    const { body } = await parseInput(z.object({ body: z.string().min(1).max(500) }), { body: formData.get('body') })
+    if (!isNextOPServer()) return { message: 'web build — no database' }
+
+    const db = openDatabase('notes')
+    const { lastInsertRowid } = db.prepare('INSERT INTO notes (body, created_at) VALUES (?, ?)').run(body, Date.now())
+    const { count } = db.prepare('SELECT COUNT(*) AS count FROM notes').get() as { count: number }
+    return { message: `saved note #${lastInsertRowid} · ${count} in notes.db` }
 }

@@ -20,10 +20,12 @@ import type { Capability, CapabilityConfig, WindowRole } from "../main/capabilit
 import type { RuntimeContext } from "../runtime/types.js"
 import type { CspConfig } from "../proxy/csp.js"
 import type { MenuConfig } from "../runtime/appMenu.js"
+import type { DatabaseConfig } from "../db/migrate.js"
 
 export type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
 export type { CspConfig } from "../proxy/csp.js"
 export type { MenuConfig, MenuHelpLink } from "../runtime/appMenu.js"
+export type { DatabaseConfig, Migration } from "../db/migrate.js"
 export type { RuntimeContext } from "../runtime/types.js"
 
 /** Cosmetic options of the main window. */
@@ -151,6 +153,13 @@ export type NextOPConfig = {
     /** Custom URL schemes handled by the app (deep links), e.g. ["myapp"]. Read with useDeepLink(). */
     protocols?: string[]
     security?: SecurityConfig
+    /**
+     * SQLite databases in userData, opened with `openDatabase(name)` from nextop-app/server. Their
+     * migrations run in order, each once, before the Next server starts:
+     * `{ notes: { migrations: ["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"] } }`.
+     * Only append migrations; editing an applied one stops the app with an error.
+     */
+    databases?: Record<string, DatabaseConfig>
     /** Auto-update via electron-updater (install it in the app). Only active in packaged builds. */
     autoUpdate?: boolean | AutoUpdateConfig
     /** Typed commands callable from the renderer and the Next server. */

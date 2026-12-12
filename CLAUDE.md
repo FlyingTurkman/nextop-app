@@ -55,7 +55,10 @@ Both packages are at `2.1.0` (see `CHANGELOG.md`; upgrading: `MIGRATION.md`). Th
 - **Docs samples:** `docs/examples/*` are the code blocks of DOCS.md, type-checked in CI (`docs-examples` job).
 - **App menu (2.1):** `menu` config → `src/runtime/appMenu.ts` (pure) replaces Electron's default
   menu (no electronjs.org Help links; Reload/DevTools only in dev unless `menu.devTools`).
-- Planned for 2.2: named windows, SQLite migrations, logging/crash reports.
+- **SQLite (2.1):** `databases` config → `src/db/migrate.ts` (pure: names, pragmas, checksummed
+  migrations in `_nextop_migrations`). Migrations run in main before the server forks
+  (`migrateDatabases` in `runtime/index.ts`); the server gets the declared files as `NEXTOP_DATABASES`.
+- Planned for 2.2: named windows, logging/crash reports.
 
 ## Monorepo Layout
 

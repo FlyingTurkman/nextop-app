@@ -56,6 +56,20 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
 - Template: `devIndicators: false` in `next.config.mjs` (Next's badge sat in the same corner).
 - `registerNextOP` option `onIpcCall` reports every IPC message on a NextOP channel.
 
+### SQLite databases
+- **`databases`** in `nextop.config.ts`: named SQLite databases with their migrations
+  (`{ notes: { migrations: ["CREATE TABLE …"] } }`), opened by name with `openDatabase("notes")`.
+  Migrations run in the main process before the Next server starts, each step once in its own
+  transaction (rolled back on failure, the app shows the error); applied steps are recorded with a
+  checksum in `_nextop_migrations`, so an edited or removed step stops the app instead of running on
+  an unknown schema.
+- `openDatabase`: connections use WAL, `foreign_keys = ON` and a 5 s busy timeout, and are shared
+  through `globalThis` (one per file across Next's server chunks and HMR). `"notes"` maps to
+  `notes.db`; 2.0's `openDatabase("notes.db")` still works. Undeclared names open without
+  migrations, with a one-time warning under `nextop dev`. Node's "SQLite is an experimental
+  feature" warning is dropped (under `next dev` it showed up as a Console Error in Next's overlay).
+- Template: a `notes` database and a "save note (SQLite)" Server Action on the demo page; e2e checks it.
+
 ### Application menu
 - **`menu`** in `nextop.config.ts` (default on): NextOP's own application menu replaces Electron's
   default, whose Help menu linked to electronjs.org (Learn More, Documentation, Community
@@ -92,7 +106,7 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
   indicator's settings and call log.
 
 ### Still open (planned for 2.2)
-- Named windows with their own capabilities, SQLite migrations, file logging and crash reports.
+- Named windows with their own capabilities, file logging and crash reports.
 
 ## 2.0.0 — `nextop-app` / `create-nextop-app`
 

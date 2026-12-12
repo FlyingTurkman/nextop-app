@@ -237,6 +237,7 @@ export default defineConfig({
 | `security.csp` | `CspConfig \| false` | `{}` | Extra sources per directive (`scriptSrc`, `styleSrc`, `imgSrc`, `fontSrc`, `connectSrc`, `mediaSrc`, `frameSrc`, `workerSrc`); `false` turns the CSP off. §14.1 |
 | `security.permissions` | `string[]` | `['clipboard-sanitized-write', 'fullscreen']` | Chromium permissions granted to the app origin; everything else denied. |
 | `security.externalProtocols` | `string[]` | `['https:', 'http:', 'mailto:']` | Schemes `openExternal` may open. |
+| `databases` | `Record<string, { migrations }>` | `{}` | SQLite databases and their migrations, opened with `openDatabase(name)`. §8.3 |
 | `commands` | `CommandRegistry` | `{}` | §7 |
 | `plugins` | `NextOPPlugin[]` | `[]` | §10.2 |
 | `autoUpdate` | `boolean \| { checkOnStartup, autoDownload, channel }` | off | Needs `electron-updater` + a `publish` target. Packaged builds only. |
@@ -484,7 +485,7 @@ RPC port.
 | `desktop.shell.openExternal(url)` | capability `external`; subject to `externalProtocols` |
 | `desktop.window.focusMain()` | capability `window` |
 | `createServerCommandClient<typeof commands>()` | capability `commands` (+ the command's own); `ctx.window` is the calling window; `.stream()` receives `ctx.emit` events |
-| `openDatabase(fileName = 'app.db')` | `node:sqlite` `DatabaseSync` in `userData` (no native module). `node:sqlite` is still experimental in Node; Node prints a warning once. |
+| `openDatabase(name = 'app')` | `node:sqlite` `DatabaseSync` for a database declared in `nextop.config` `databases` (§8.3), in `userData` (no native module). `node:sqlite` is still flagged experimental in Node; NextOP drops that one warning so it doesn't show up as an error in dev. |
 | `parseInput(schema, value)` | Standard Schema validation for Server Action input. |
 
 ### 8.1 Example
@@ -546,6 +547,53 @@ cache.
 
 So an internal window that can't call a command over IPC can't reach it through a Server Action
 either. `serverCallerRole: 'trusted'` restores the 2.0 behaviour (every server call trusted).
+
+### 8.3 SQLite databases (`databases` + `openDatabase`)
+
+Declare each database and its tables in `nextop.config.ts`, then open it by name from server code
+(Server Components, Server Actions, Route Handlers):
+
+```ts
+// nextop.config.ts
+export default defineConfig({
+    databases: {
+        notes: {
+            migrations: [
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                ["ALTER TABLE notes ADD COLUMN created_at INTEGER", "CREATE INDEX notes_created ON notes(created_at)"],
+            ],
+        },
+        cache: { migrations: ["CREATE TABLE entries (key TEXT PRIMARY KEY, value TEXT)"] },
+    },
+})
+```
+```ts
+// app/notes/actions.ts
+"use server"
+import { openDatabase } from "nextop-app/server"
+
+export async function addNote(body: string) {
+    openDatabase("notes").prepare("INSERT INTO notes (body) VALUES (?)").run(body)
+}
+```
+
+- **Files:** `"notes"` is `<userData>/notes.db`; a name with an extension (`"notes.db"`) is used as
+  is, so 2.0 code keeps working. Names: letters, digits, `_`, `-`, `.`.
+- **Migrations run in the main process at launch, before the Next server starts**, so no request
+  sees an old schema. Each step (an SQL string, or a list of statements) runs once, in its own
+  transaction; a failing step is rolled back and the app shows "could not start" with the error.
+- **Only append.** Applied steps are recorded with a checksum in `_nextop_migrations`. Editing or
+  removing an applied step stops the app with an error instead of running on an unknown schema.
+  Under `nextop dev`, saving the config re-runs the migrations.
+- **Connections:** WAL journal, `foreign_keys = ON`, 5 s `busy_timeout`; one connection per file,
+  shared by all server code.
+- An undeclared name still opens (no migrations); `nextop dev` warns once.
+- **Rows have a null prototype** (that's how `node:sqlite` returns them). Spread them before
+  passing them to a Client Component, or React refuses them ("Only plain objects … can be passed
+  to Client Components"): `rows.map((row) => ({ ...row }))`.
+- The data is reachable only from server code. Pages call Server Actions or commands; there is no
+  renderer API for raw SQL.
+- `node:sqlite` has no encryption. Keep secrets in `useSecureStore`.
 
 ---
 

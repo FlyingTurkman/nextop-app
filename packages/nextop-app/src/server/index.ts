@@ -11,6 +11,7 @@
  */
 import type { CommandClient, CommandRegistry, StandardSchemaV1, InferSchemaOutput } from "../commands/index.js"
 import { validateWithSchema } from "../commands/index.js"
+import { configureConnection, databaseFileName, loadSqlite } from "../db/migrate.js"
 
 export { validateWithSchema as validate } from "../commands/index.js"
 export type { StandardSchemaV1 } from "../commands/index.js"
@@ -175,37 +176,66 @@ export type SqliteDatabase = {
     close: () => void
 }
 
-const databases = new Map<string, SqliteDatabase>()
+// On globalThis: Next can bundle this module into several server chunks (and HMR reloads it), all
+// of which must share one connection per database file.
+const DATABASES_KEY = Symbol.for("nextop.server.databases")
+const openDatabases: Map<string, SqliteDatabase> =
+    ((globalThis as Record<symbol, unknown>)[DATABASES_KEY] as Map<string, SqliteDatabase> | undefined) ??
+    ((globalThis as Record<symbol, unknown>)[DATABASES_KEY] = new Map<string, SqliteDatabase>())
+const warnedUndeclared = new Set<string>()
+
+/** Database files declared in nextop.config `databases` (their migrations ran before the server started). */
+function declaredDatabaseFiles(): Set<string> {
+    try {
+        const names = JSON.parse(process.env.NEXTOP_DATABASES ?? "[]")
+        return new Set(Array.isArray(names) ? names.filter((name): name is string => typeof name === "string") : [])
+    } catch {
+        return new Set()
+    }
+}
 
 /**
  * Opens (or reuses) a SQLite database in the app's userData folder using Node's built-in
- * `node:sqlite` — no native module, so no electron-rebuild step. Server-side only.
+ * `node:sqlite` (no native module, so no electron-rebuild step). Server-side only.
+ *
+ * Declare the database and its tables in `nextop.config.ts`; the migrations have already run when
+ * the server starts:
  *
  * ```ts
- * const db = openDatabase('notes.db')
- * db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)')
- * db.prepare('INSERT INTO notes (body) VALUES (?)').run(body)
+ * // nextop.config.ts
+ * databases: { notes: { migrations: ['CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)'] } }
+ *
+ * // a Server Action
+ * openDatabase('notes').prepare('INSERT INTO notes (body) VALUES (?)').run(body)
  * ```
+ *
+ * `"notes"` is the file `notes.db`; a name with an extension (`"notes.db"`) is used as is.
+ * Connections use WAL, foreign keys on and a 5 s busy timeout. An undeclared name still opens
+ * (without migrations); `nextop dev` warns about it once.
  */
-export function openDatabase(fileName = "app.db"): SqliteDatabase {
+export function openDatabase(name = "app"): SqliteDatabase {
     const userData = process.env.NEXTOP_USER_DATA
     if (!isNextOPServer() || !userData) {
         throw new Error("NextOP: openDatabase is only available inside the NextOP server process.")
     }
-    if (!/^[\w.-]+$/.test(fileName)) {
-        throw new Error(`NextOP: Invalid database file name "${fileName}" (letters, digits, "._-" only).`)
+    let file: string
+    try {
+        file = databaseFileName(name)
+    } catch (error) {
+        throw new Error(`NextOP: ${error instanceof Error ? error.message : String(error)}`)
     }
-    const cached = databases.get(fileName)
+    const cached = openDatabases.get(file)
     if (cached) return cached
 
-    const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => any }).getBuiltinModule
-    const sqlite = getBuiltin?.("node:sqlite")
-    if (!sqlite?.DatabaseSync) {
-        throw new Error("NextOP: node:sqlite is not available in this Electron/Node version.")
+    if (process.env.NODE_ENV === "development" && !declaredDatabaseFiles().has(file) && !warnedUndeclared.has(file)) {
+        warnedUndeclared.add(file)
+        console.warn(`NextOP: database "${name}" isn't declared in nextop.config \`databases\`, so it has no migrations.`)
     }
+    const { DatabaseSync } = loadSqlite()
     const separator = userData.includes("\\") ? "\\" : "/"
-    const db: SqliteDatabase = new sqlite.DatabaseSync(`${userData}${separator}${fileName}`)
-    databases.set(fileName, db)
+    const db = new DatabaseSync(`${userData}${separator}${file}`) as unknown as SqliteDatabase
+    configureConnection(db)
+    openDatabases.set(file, db)
     return db
 }
 

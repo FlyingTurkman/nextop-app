@@ -36,6 +36,7 @@ import {
 import { createDevTools, type DevTools } from "./devTools.js"
 import { buildAppMenuTemplate, resolveMenuConfig } from "./appMenu.js"
 import { DEFAULT_EXTERNAL_PROTOCOLS, isAllowedExternalUrl } from "../main/security.js"
+import { applyMigrations, configureConnection, loadSqlite, normalizeDatabases } from "../db/migrate.js"
 
 export type { RuntimeContext } from "./types.js"
 export type { NextOPConfig } from "../config/index.js"
@@ -162,6 +163,10 @@ export function createApp(config: NextOPConfig): void {
     const roleKey = randomBytes(32).toString("hex")
     const serverCallerRole = config.security?.serverCallerRole ?? "inherit"
     const devIndicator = resolveDevIndicator(config.devIndicator, dev)
+    // Validated up front so a typo in `databases` fails before any window opens.
+    let declaredDatabases: ReturnType<typeof normalizeDatabases> = new Map()
+    let databaseConfigError: unknown = null
+    try { declaredDatabases = normalizeDatabases(config.databases) } catch (error) { databaseConfigError = error }
     const devLog: DevLog | null = devIndicator ? createDevLog() : null
     const devBuilder: DevBuilder | null = devIndicator?.build ? createDevBuilder(projectDir) : null
     let devSettings: DevSettingsStore | null = null
@@ -406,6 +411,8 @@ export function createApp(config: NextOPConfig): void {
                     NODE_ENV: dev ? "development" : "production",
                     NEXTOP_SERVER: "1",
                     NEXTOP_USER_DATA: userData,
+                    // Declared database files (nextop.config databases); migrations already ran in main.
+                    NEXTOP_DATABASES: JSON.stringify([...declaredDatabases.keys()]),
                     // Read by nextop-app/proxy (security.csp).
                     NEXTOP_CSP: config.security?.csp === false ? "false" : JSON.stringify(config.security?.csp ?? {}),
                 },
@@ -488,6 +495,22 @@ export function createApp(config: NextOPConfig): void {
                 await relaunchServer()
             } catch (error) {
                 showFatal(error)
+            }
+        }
+
+        /** Applies the migrations of every declared database before the server can serve a request. */
+        const migrateDatabases = () => {
+            if (declaredDatabases.size === 0) return
+            const { DatabaseSync } = loadSqlite()
+            for (const [file, { name, migrations }] of declaredDatabases) {
+                const db = new DatabaseSync(path.join(userData, file))
+                try {
+                    configureConnection(db)
+                    const { applied, version } = applyMigrations(db, name, migrations)
+                    if (applied.length > 0) log(`Database "${name}": applied migration${applied.length > 1 ? "s" : ""} ${applied.join(", ")} (now at ${version}).`)
+                } finally {
+                    db.close()
+                }
             }
         }
 
@@ -611,6 +634,13 @@ export function createApp(config: NextOPConfig): void {
         }
 
         // ── Boot ───────────────────────────────────────────────────────────────────────────────
+        try {
+            if (databaseConfigError) throw databaseConfigError
+            migrateDatabases()
+        } catch (error) {
+            showFatal(error)
+            return
+        }
         try {
             server = await startServer(config.next?.preferredPort ?? 3000)
         } catch (error) {

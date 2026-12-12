@@ -139,6 +139,21 @@ check('Server Action calls a main-process command + desktop.app.getVersion', typ
 check('Server Action knows its window (signed webContents id)', /from window #[1-9]\d*\b/.test(action.value ?? ''), (action.value ?? '').match(/window #\S+/)?.[0] ?? '')
 check('server-called command streams ctx.emit events back', /countdown 2,1 → liftoff/.test(action.value ?? ''), (action.value ?? '').match(/countdown.*/)?.[0] ?? '')
 
+// ── SQLite: the "notes" database from nextop.config `databases` is migrated before the server starts ──
+const note = await main.evaluate(`(async () => {
+  const form = document.querySelector('[data-testid=note-form]')
+  if (!form) return 'no note form'
+  form.requestSubmit()
+  for (let i = 0; i < 40; i++) {
+    const text = document.querySelector('[data-testid=output]')?.textContent ?? ''
+    const line = text.split('\\n').find((l) => l.startsWith('saveNote'))
+    if (line) return line
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  return 'timeout'
+})()`)
+check('Server Action writes to a migrated SQLite database (openDatabase)', /saveNote → saved note #[1-9]\d* · [1-9]\d* in notes\.db/.test(note.value ?? ''), String(note.value ?? note.error))
+
 // ── Content Security Policy (template proxy.ts) ──
 const csp = await main.evaluate(`fetch(location.href).then((r) => r.headers.get('content-security-policy'))`)
 check('pages are served with a nonce-based CSP', typeof csp.value === 'string' && /script-src [^;]*'nonce-[^']+'[^;]*'strict-dynamic'/.test(csp.value), String(csp.value ?? csp.error).slice(0, 90))
