@@ -13,9 +13,10 @@
  * registerNextOP with the configured security, commands, plugins, auto-update.
  */
 import {
-    app, BrowserWindow, Notification, clipboard, dialog, screen, utilityProcess,
-    type BrowserWindowConstructorOptions, type UtilityProcess,
+    app, BrowserWindow, Notification, clipboard, dialog, screen, shell, utilityProcess, webContents,
+    type BrowserWindowConstructorOptions, type WebContents,
 } from "electron"
+import { spawn } from "child_process"
 import { randomBytes } from "crypto"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -28,6 +29,11 @@ import { readWindowState, trackWindowState } from "./windowState.js"
 import { createSplashWindow } from "./splash.js"
 import { createUpdater } from "./updater.js"
 import { createDeepLinkQueue, extractDeepLinks } from "./deepLink.js"
+import {
+    createDevBuilder, createDevLog, createDevSettingsStore, registerDevIndicator, resolveDevIndicator,
+    type DevBuilder, type DevLog, type DevSettingsStore,
+} from "./devIndicator.js"
+import { createDevTools, type DevTools } from "./devTools.js"
 
 export type { RuntimeContext } from "./types.js"
 export type { NextOPConfig } from "../config/index.js"
@@ -52,19 +58,80 @@ function log(message: string) {
 }
 
 /** Prefixes every line of a child stream so main and server logs are distinguishable in one terminal. */
-function pipeWithPrefix(stream: NodeJS.ReadableStream | null, prefix: string, target: NodeJS.WriteStream) {
+function pipeWithPrefix(stream: NodeJS.ReadableStream | null, prefix: string, target: NodeJS.WriteStream, onLine?: (line: string) => void) {
     if (!stream) return
     let buffer = ""
+    const emit = (line: string) => {
+        target.write(`${prefix} ${line}\n`)
+        onLine?.(line)
+    }
     stream.on("data", (chunk: Buffer) => {
         buffer += chunk.toString()
         const lines = buffer.split(/\r?\n/)
         buffer = lines.pop() ?? ""
-        for (const line of lines) target.write(`${prefix} ${line}\n`)
+        for (const line of lines) emit(line)
     })
-    stream.on("end", () => { if (buffer) target.write(`${prefix} ${buffer}\n`) })
+    stream.on("end", () => { if (buffer) emit(buffer) })
 }
 
-type ServerHandle = { process: UtilityProcess, port: number, standalone: boolean }
+/** The Next server's process, whichever way it was started (see forkServerProcess). */
+type ServerChild = {
+    /** For logs: "utility process" or "Node process". */
+    kind: string
+    stdout: NodeJS.ReadableStream | null
+    stderr: NodeJS.ReadableStream | null
+    postMessage: (message: unknown) => void
+    onMessage: (listener: (message: any) => void) => void
+    onExit: (listener: (code: number | null) => void) => void
+    kill: () => void
+}
+
+/**
+ * Starts serverProcess.js. Normally an Electron utility process. In dev on Windows, when the
+ * `nextop` CLI says where Node is (NEXTOP_NODE), a plain Node child with a hidden console instead:
+ * Electron's processes have no console there, so every console program Next starts (Turbopack runs
+ * PostCSS and webpack loaders in `node` workers) would open its own terminal window. Children of a
+ * Node process started with windowsHide inherit its hidden console.
+ */
+function forkServerProcess(options: { cwd: string, serviceName: string, env: NodeJS.ProcessEnv, dev: boolean }): ServerChild {
+    const nodePath = process.env.NEXTOP_NODE
+    if (options.dev && process.platform === "win32" && nodePath) {
+        const child = spawn(nodePath, [SERVER_PROCESS_PATH], {
+            cwd: options.cwd,
+            env: options.env,
+            stdio: ["ignore", "pipe", "pipe", "ipc"],
+            windowsHide: true,
+            // Structured clone, like utilityProcess messages (keeps Dates, typed arrays, …).
+            serialization: "advanced",
+        })
+        return {
+            kind: "Node process",
+            stdout: child.stdout,
+            stderr: child.stderr,
+            postMessage: (message) => { if (child.connected) child.send(message as any) },
+            onMessage: (listener) => { child.on("message", listener) },
+            onExit: (listener) => { child.on("exit", (code) => listener(code)) },
+            kill: () => { child.kill() },
+        }
+    }
+    const child = utilityProcess.fork(SERVER_PROCESS_PATH, [], {
+        cwd: options.cwd,
+        serviceName: options.serviceName,
+        stdio: "pipe",
+        env: options.env,
+    })
+    return {
+        kind: "utility process",
+        stdout: child.stdout,
+        stderr: child.stderr,
+        postMessage: (message) => child.postMessage(message),
+        onMessage: (listener) => { child.on("message", listener) },
+        onExit: (listener) => { child.on("exit", listener) },
+        kill: () => { child.kill() },
+    }
+}
+
+type ServerHandle = { process: ServerChild, port: number, standalone: boolean }
 
 /** Capability each server RPC method needs when it runs on behalf of a window (serverCallerRole: 'inherit'). */
 const SERVER_METHOD_CAPABILITIES: Record<string, Capability | null> = {
@@ -92,6 +159,10 @@ export function createApp(config: NextOPConfig): void {
     // Signs the x-nextop-role header so the server knows which window sent a request.
     const roleKey = randomBytes(32).toString("hex")
     const serverCallerRole = config.security?.serverCallerRole ?? "inherit"
+    const devIndicator = resolveDevIndicator(config.devIndicator, dev)
+    const devLog: DevLog | null = devIndicator ? createDevLog() : null
+    const devBuilder: DevBuilder | null = devIndicator?.build ? createDevBuilder(projectDir) : null
+    let devSettings: DevSettingsStore | null = null
 
     // ── Single instance ────────────────────────────────────────────────────────────────────────
     if ((config.singleInstance ?? true) && !app.requestSingleInstanceLock()) {
@@ -156,10 +227,13 @@ export function createApp(config: NextOPConfig): void {
     let server: ServerHandle | null = null
     let registration: NextOPHandle | null = null
     let appOrigin = ""
+    let serverStartedAt = 0
+    let serverRestarts = 0
     const ipcExtensions: Array<(api: NextOPExtensionApi) => void> = []
 
     app.on("before-quit", () => {
         quitting = true
+        devBuilder?.dispose()
         server?.process.kill()
     })
     app.on("window-all-closed", () => {
@@ -169,6 +243,26 @@ export function createApp(config: NextOPConfig): void {
     app.whenReady().then(async () => {
         const updater = createUpdater(autoUpdateConfig)
         const userData = app.getPath("userData")
+        if (devIndicator) devSettings = createDevSettingsStore(path.join(userData, "nextop-dev-indicator.json"), devIndicator)
+        const serverServiceName = `${appName} Next.js server`
+        // Stats requests to the server process (dev indicator → Tools → Processes).
+        let statsId = 0
+        const statsWaiters = new Map<number, (stats: { pid: number, rssKB: number, cpu: number } | null) => void>()
+        const devTools: DevTools | null = devIndicator ? createDevTools({
+            userData,
+            protocols,
+            openDeepLink: (url) => { deepLinks.push(url); focusMain() },
+            mainWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+            roleOf: () => roleOfContents,
+            serverServiceName,
+            serverStats: () => new Promise((resolve) => {
+                if (!server) return resolve(null)
+                const id = ++statsId
+                const timer = setTimeout(() => { statsWaiters.delete(id); resolve(null) }, 1500)
+                statsWaiters.set(id, (stats) => { clearTimeout(timer); resolve(stats) })
+                server.process.postMessage({ type: "stats", id })
+            }),
+        }) : null
 
         const splashSetting = config.splash ?? !dev
         const splash = splashSetting
@@ -242,21 +336,50 @@ export function createApp(config: NextOPConfig): void {
                     api.handle("deep-link:getPending", () => deepLinks.takePending())
                     updater.register(api)
                     externalOpen = api.openExternal
+                    roleOfContents = api.roleOf
+                    if (devIndicator && devLog && devSettings) {
+                        registerDevIndicator(api, {
+                            settings: devSettings,
+                            builder: devBuilder ?? createDevBuilder(projectDir),
+                            openPath: (dir) => shell.openPath(dir),
+                            tools: devTools!,
+                            appName,
+                            projectDir,
+                            capabilities: capabilityConfig,
+                            server: () => server && {
+                                origin: appOrigin,
+                                mode: dev ? "dev" : server.standalone ? "production, standalone" : "production",
+                                process: server.process.kind,
+                                restarts: serverRestarts,
+                                startedAt: serverStartedAt,
+                            },
+                            restartServer,
+                            log: devLog,
+                        })
+                    }
                     for (const extension of ipcExtensions) extension(api)
                 },
+                ...(devTools ? { onPermissionRequest: (request) => devTools.permissions.record(request) } : {}),
+                ...(devLog ? {
+                    onIpcCall: ({ sender, ...call }) => {
+                        if (!devLog.hasWindow(sender.id)) sender.once("destroyed", () => devLog.forget(sender.id))
+                        devLog.push(sender.id, { at: Date.now(), ...call })
+                    },
+                } : {}),
             })
         }
         let externalOpen: (url: unknown) => void = () => {}
+        let roleOfContents: ((contents: WebContents) => WindowRole) | null = null
 
         // ── Next server in a utility process ───────────────────────────────────────────────────
         const restartTimes: number[] = []
 
         const startServer = (preferredPort: number) => new Promise<ServerHandle>((resolve, reject) => {
-            const child = utilityProcess.fork(SERVER_PROCESS_PATH, [], {
+            const child = forkServerProcess({
                 // A packaged app lives in app.asar, which can't be a working directory.
                 cwd: app.isPackaged ? path.dirname(app.getAppPath()) : projectDir,
-                serviceName: `${appName} Next.js server`,
-                stdio: "pipe",
+                serviceName: serverServiceName,
+                dev,
                 env: {
                     ...process.env,
                     NODE_ENV: dev ? "development" : "production",
@@ -267,10 +390,10 @@ export function createApp(config: NextOPConfig): void {
                 },
             })
             pipeWithPrefix(child.stdout, "\x1b[35m[next]\x1b[0m", process.stdout)
-            pipeWithPrefix(child.stderr, "\x1b[35m[next]\x1b[0m", process.stderr)
+            pipeWithPrefix(child.stderr, "\x1b[35m[next]\x1b[0m", process.stderr, devTools ? (line) => devTools.serverLine(line) : undefined)
 
             let settled = false
-            child.on("message", (message: any) => {
+            child.onMessage((message: any) => {
                 if (message?.type === "ready" && !settled) {
                     settled = true
                     resolve({ process: child, port: message.port, standalone: message.standalone === true })
@@ -279,9 +402,12 @@ export function createApp(config: NextOPConfig): void {
                     reject(new Error(message.message))
                 } else if (message?.type === "rpc") {
                     handleServerRpc(child, message)
+                } else if (message?.type === "stats-result") {
+                    statsWaiters.get(message.id)?.({ pid: message.pid, rssKB: message.rssKB, cpu: message.cpu })
+                    statsWaiters.delete(message.id)
                 }
             })
-            child.on("exit", (code) => {
+            child.onExit((code) => {
                 if (!settled) {
                     settled = true
                     reject(new Error(`Next server process exited during startup (code ${code}).`))
@@ -292,6 +418,24 @@ export function createApp(config: NextOPConfig): void {
             child.postMessage({ type: "start", dir: projectDir, dev, token: serverToken, roleKey, preferredPort })
         })
 
+        /** Starts the server again (same port if possible) and points every window at it. */
+        const relaunchServer = async () => {
+            const previous = appOrigin
+            // Try the same port first so open windows keep their origin.
+            server = await startServer(Number(new URL(previous).port))
+            serverStartedAt = Date.now()
+            serverRestarts++
+            appOrigin = `http://127.0.0.1:${server.port}`
+            log(`Next server ready on ${appOrigin} (restart ${serverRestarts}).`)
+            register()
+            for (const w of BrowserWindow.getAllWindows()) {
+                if (w.isDestroyed()) continue
+                const current = w.webContents.getURL()
+                const pathPart = current.startsWith(previous) ? current.slice(previous.length) : "/"
+                w.loadURL(appOrigin + (pathPart || "/"))
+            }
+        }
+
         const onServerCrash = async (code: number | null) => {
             server = null
             const now = Date.now()
@@ -300,22 +444,29 @@ export function createApp(config: NextOPConfig): void {
                 restartTimes.push(now)
                 log(`Next server exited (code ${code}). Restarting…`)
                 try {
-                    const previous = appOrigin
-                    // Try the same port first so open windows keep their origin.
-                    server = await startServer(Number(new URL(previous).port))
-                    appOrigin = `http://127.0.0.1:${server.port}`
-                    register()
-                    for (const w of BrowserWindow.getAllWindows()) {
-                        if (w.isDestroyed()) continue
-                        const current = w.webContents.getURL()
-                        const pathPart = current.startsWith(previous) ? current.slice(previous.length) : "/"
-                        w.loadURL(appOrigin + (pathPart || "/"))
-                    }
+                    await relaunchServer()
                 } catch (error) {
                     showFatal(error)
                 }
             } else {
                 showFatal(new Error(`The Next server stopped (code ${code}) and was restarted too often.`))
+            }
+        }
+
+        /** Deliberate restart (dev indicator): not a crash, so it doesn't count toward the limit. */
+        const restartServer = async () => {
+            const current = server
+            if (!current || quitting) return
+            server = null // the exit handler now ignores this process
+            await new Promise<void>((resolve) => {
+                current.process.onExit(() => resolve())
+                current.process.kill()
+            })
+            log("Restarting the Next server…")
+            try {
+                await relaunchServer()
+            } catch (error) {
+                showFatal(error)
             }
         }
 
@@ -329,15 +480,34 @@ export function createApp(config: NextOPConfig): void {
 
         // RPC from the Next server (nextop-app/server). The server is the app's own code and only
         // reachable with the per-launch token; during a request it acts for the window that sent it.
-        const handleServerRpc = async (child: UtilityProcess, message: { id: number, method: string, args: unknown[], role?: unknown }) => {
+        const handleServerRpc = async (child: ServerChild, message: {
+            id: number, method: string, args: unknown[], role?: unknown, windowId?: unknown, stream?: unknown
+        }) => {
             const reply = (payload: { ok: boolean, value?: unknown, error?: string }) =>
                 child.postMessage({ type: "rpc-result", id: message.id, ...payload })
+            const windowId = typeof message.windowId === "number" && Number.isSafeInteger(message.windowId) ? message.windowId : null
+            const started = Date.now()
+            const record = (error?: string) => devLog?.push(windowId, {
+                at: Date.now(), channel: `server:${String(message.method)}`, ok: error === undefined,
+                ...(message.method === "command" && Array.isArray(message.args) && typeof message.args[0] === "string" ? { detail: message.args[0] } : {}),
+                ...(error === undefined ? {} : { error }), durationMs: Date.now() - started,
+            })
             try {
                 const args = Array.isArray(message.args) ? message.args : []
-                const value = await serverRpcMethods(message.method, args, typeof message.role === "string" ? message.role : null)
+                const value = await serverRpcMethods(message.method, args, {
+                    role: typeof message.role === "string" ? message.role : null,
+                    windowId,
+                    // ctx.emit of a command called with .stream() → back to the server's onEvent.
+                    emit: message.stream === true
+                        ? (event) => child.postMessage({ type: "rpc-event", id: message.id, event })
+                        : () => {},
+                })
                 reply({ ok: true, value })
+                record()
             } catch (error) {
-                reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
+                const text = error instanceof Error ? error.message : String(error)
+                reply({ ok: false, error: text })
+                record(text)
             }
         }
 
@@ -351,13 +521,35 @@ export function createApp(config: NextOPConfig): void {
             return isCapabilityAllowed(capabilityConfig, role, capability)
         }
 
-        const serverRpcMethods = async (method: string, args: unknown[], role: string | null): Promise<unknown> => {
-            const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+        /**
+         * The window a server call is for: the webContents id the main process signed into the
+         * request. null when the call isn't tied to a window or the window is gone. Rejected if the
+         * webContents no longer has the role it was signed with.
+         */
+        const callerWindow = (role: string | null, windowId: number | null): BrowserWindow | null => {
+            if (windowId === null) return null
+            const contents = webContents.fromId(windowId)
+            if (!contents || contents.isDestroyed()) return null
+            if (role !== null && roleOfContents && roleOfContents(contents) !== role) {
+                throw new Error("NextOP: Rejected a server call — the calling window's role has changed.")
+            }
+            return BrowserWindow.fromWebContents(contents)
+        }
+
+        const serverRpcMethods = async (
+            method: string,
+            args: unknown[],
+            call: { role: string | null, windowId: number | null, emit: (event: unknown) => void },
+        ): Promise<unknown> => {
+            const { role } = call
             const required = SERVER_METHOD_CAPABILITIES[method]
             if (required === undefined) throw new Error(`Unknown NextOP server method "${method}".`)
             if (required && !serverCallAllowed(role, required)) {
                 throw new Error(`NextOP: Rejected "${method}" from a Server Action — the ${role} window lacks the "${required}" capability.`)
             }
+            const caller = callerWindow(role, call.windowId)
+            // Dialogs attach to the window that made the request (the main window otherwise).
+            const parent = caller ?? (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null)
             switch (method) {
                 case "app.getVersion": return app.getVersion()
                 case "app.getPath": {
@@ -388,8 +580,8 @@ export function createApp(config: NextOPConfig): void {
                 case "command":
                     return runCommand(commands, args[0], args[1], {
                         caller: "server",
-                        window: null,
-                        emit: () => {},
+                        window: caller,
+                        emit: call.emit,
                         // The command's own capability is checked for the requesting window too.
                         isAllowed: (capability) => serverCallAllowed(role, capability),
                     })
@@ -405,7 +597,8 @@ export function createApp(config: NextOPConfig): void {
             return
         }
         appOrigin = `http://127.0.0.1:${server.port}`
-        log(`Next server ready on ${appOrigin} (${dev ? "dev" : server.standalone ? "production, standalone" : "production"}, utility process).`)
+        serverStartedAt = Date.now()
+        log(`Next server ready on ${appOrigin} (${dev ? "dev" : server.standalone ? "production, standalone" : "production"}, ${server.process.kind}).`)
         register()
 
         try {

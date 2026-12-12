@@ -93,15 +93,37 @@ const perm = await main.evaluate(`navigator.permissions.query({ name: 'geolocati
 check('geolocation permission denied by default', perm.value === 'denied', String(perm.value ?? perm.error))
 
 // ── Server Action → main-process command through the utility-process bridge ──
+// Hydration / runtime errors: the template turns Next's own indicator off (devIndicators: false), so
+// collect what React and Next report on the console and as uncaught errors instead.
+await main.send('Page.enable')
+await main.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+  window.__nextopErrors = []
+  const original = console.error
+  console.error = function (...args) { window.__nextopErrors.push(args.map(String).join(' ')); return original.apply(this, args) }
+  addEventListener('error', (e) => window.__nextopErrors.push(String(e.message)))
+` })
 await main.evaluate(`location.href = '/demo'`)
 await sleep(6000)
-// The Next dev overlay lists runtime / hydration errors as "N Issue(s)" in a shadow root.
 const issues = await main.evaluate(`(() => {
-  const root = document.querySelector('nextjs-portal')?.shadowRoot
-  const badge = root && [...root.querySelectorAll('button')].find((b) => /Issue/.test(b.textContent))
-  return badge ? badge.textContent.trim() : 'none'
+  if (!Array.isArray(window.__nextopErrors)) return 'error hook not installed'
+  const errors = window.__nextopErrors.filter((m) => /hydrat|did not match|Uncaught|Error:/i.test(m))
+  return errors.length ? errors[0].slice(0, 160) : 'none'
 })()`)
 check('demo page renders without Next.js errors (hydration)', issues.value === 'none', String(issues.value ?? issues.error))
+
+// ── Dev indicator: drawn by the preload (closed shadow root) in dev only; pages can't reach its channels ──
+const devMode = !process.env.NEXTOP_E2E_PACKAGED
+const indicator = await main.evaluate(`(async () => {
+  for (let i = 0; i < 20 && !document.querySelector('nextop-dev-indicator'); i++) await new Promise((r) => setTimeout(r, 250))
+  const host = document.querySelector('nextop-dev-indicator')
+  let bridge = 'allowed'
+  try { await window.desktop.ipcRenderer.invoke('nextop:dev:info') } catch (e) { bridge = /not an allowed/.test(String(e)) ? 'blocked' : String(e) }
+  return { present: !!host, openShadow: !!host?.shadowRoot, bridge }
+})()`)
+check(devMode ? 'dev indicator is shown (closed shadow root)' : 'no dev indicator in the packaged app',
+    devMode ? indicator.value?.present === true && indicator.value.openShadow === false : indicator.value?.present === false,
+    JSON.stringify(indicator.value ?? indicator.error))
+check('pages cannot call the dev indicator channels', indicator.value?.bridge === 'blocked', JSON.stringify(indicator.value?.bridge))
 const action = await main.evaluate(`(async () => {
   const form = document.querySelector('form')
   if (!form) return 'no form (page not loaded yet)'
@@ -114,6 +136,8 @@ const action = await main.evaluate(`(async () => {
   return 'timeout: ' + document.querySelector('[data-testid=output]')?.textContent
 })()`)
 check('Server Action calls a main-process command + desktop.app.getVersion', typeof action.value === 'string' && /Hello, Grace.*via Server Action.*app v/.test(action.value), (action.value ?? action.error ?? '').trim())
+check('Server Action knows its window (signed webContents id)', /from window #[1-9]\d*\b/.test(action.value ?? ''), (action.value ?? '').match(/window #\S+/)?.[0] ?? '')
+check('server-called command streams ctx.emit events back', /countdown 2,1 → liftoff/.test(action.value ?? ''), (action.value ?? '').match(/countdown.*/)?.[0] ?? '')
 
 // ── Content Security Policy (template proxy.ts) ──
 const csp = await main.evaluate(`fetch(location.href).then((r) => r.headers.get('content-security-policy'))`)

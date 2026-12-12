@@ -23,7 +23,12 @@ type ParentPort = {
 
 type RpcState = {
     nextId: number
-    pending: Map<number, { resolve: (value: unknown) => void, reject: (error: Error) => void }>
+    pending: Map<number, {
+        resolve: (value: unknown) => void
+        reject: (error: Error) => void
+        /** Stream events of a command called with `.stream()`. */
+        onEvent?: (event: unknown) => void
+    }>
     listening: boolean
 }
 
@@ -32,7 +37,9 @@ const STATE_KEY = Symbol.for("nextop.server.rpc")
 
 function getParentPort(): ParentPort | null {
     if (typeof process === "undefined" || process.env.NEXTOP_SERVER !== "1") return null
-    return ((process as unknown as { parentPort?: ParentPort }).parentPort) ?? null
+    // Set by NextOP's server process; covers both the utility process and the Node child (dev on Windows).
+    const shared = (globalThis as unknown as Record<symbol, ParentPort | undefined>)[Symbol.for("nextop.server.parentPort")]
+    return shared ?? ((process as unknown as { parentPort?: ParentPort }).parentPort) ?? null
 }
 
 /** Is this code running inside NextOP's Next server process? */
@@ -41,7 +48,7 @@ export function isNextOPServer(): boolean {
 }
 
 const REQUEST_CONTEXT_KEY = Symbol.for("nextop.server.requestContext")
-type RequestContextStorage = { getStore: () => { role: string | null } | undefined }
+type RequestContextStorage = { getStore: () => { role: string | null, windowId?: number | null } | undefined }
 
 /**
  * Role of the window whose request is being handled ("main", "internal", or "unknown" for requests
@@ -54,7 +61,22 @@ export function getRequestRole(): string | null {
     return storage?.getStore()?.role ?? null
 }
 
+/**
+ * webContents id of the window whose request is being handled: the main process signs it with the
+ * role, so it can't be forged by the page. null outside a request, for requests not tied to a
+ * window, and on servers started without role signing. Desktop calls made during the request use
+ * it automatically (dialogs attach to that window, commands get it as `ctx.window`).
+ */
+export function getRequestWindowId(): number | null {
+    const storage = (globalThis as unknown as Record<symbol, RequestContextStorage | undefined>)[REQUEST_CONTEXT_KEY]
+    return storage?.getStore()?.windowId ?? null
+}
+
 function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+    return rpcCall<T>(method, args)
+}
+
+function rpcCall<T = unknown>(method: string, args: unknown[], onEvent?: (event: unknown) => void): Promise<T> {
     const port = getParentPort()
     if (!port) {
         return Promise.reject(new Error("NextOP: Desktop APIs are only available inside the NextOP server process."))
@@ -65,6 +87,10 @@ function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
     if (!state.listening) {
         state.listening = true
         port.on("message", ({ data }) => {
+            if (data?.type === "rpc-event") {
+                state.pending.get(data.id)?.onEvent?.(data.event)
+                return
+            }
             if (data?.type !== "rpc-result") return
             const pending = state.pending.get(data.id)
             if (!pending) return
@@ -75,11 +101,13 @@ function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
     }
 
     const id = ++state.nextId
-    // The calling window's role travels with every call; the main process applies its capabilities.
+    // The calling window travels with every call: the main process applies its role's capabilities
+    // and uses the window itself (dialog parent, ctx.window).
     const role = getRequestRole()
+    const windowId = getRequestWindowId()
     return new Promise<T>((resolve, reject) => {
-        state.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
-        port.postMessage({ type: "rpc", id, method, args, role })
+        state.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, ...(onEvent ? { onEvent } : {}) })
+        port.postMessage({ type: "rpc", id, method, args, role, windowId, stream: !!onEvent })
     })
 }
 
@@ -120,15 +148,17 @@ export const desktop = {
 
 /**
  * Typed client for the app's commands, usable from Server Actions / Route Handlers.
- * Commands run in the main process with `caller: "server"` (no `emit` streaming). During a request
- * they are checked against the capabilities of the window that sent it (`security.serverCallerRole`).
+ * Commands run in the main process with `caller: "server"`; `ctx.window` is the window that sent
+ * the request (null outside one). During a request they are checked against that window's
+ * capabilities (`security.serverCallerRole`). `.stream(input, onEvent)` receives `ctx.emit` events.
  */
 export function createServerCommandClient<R extends CommandRegistry>(): CommandClient<R> {
     return new Proxy({} as CommandClient<R>, {
         get(_target, name) {
             if (typeof name !== "string" || name === "then") return undefined
-            const call = (input?: unknown) => rpc("command", name, input)
-            call.stream = (input: unknown) => rpc("command", name, input)
+            const call = (input?: unknown) => rpcCall("command", [name, input])
+            call.stream = (input: unknown, onEvent: (event: unknown) => void) =>
+                rpcCall("command", [name, input], typeof onEvent === "function" ? onEvent : () => {})
             return call
         },
     })

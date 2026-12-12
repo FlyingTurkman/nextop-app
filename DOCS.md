@@ -225,7 +225,8 @@ export default defineConfig({
 | `appName` | `string` | Electron app name | Splash text, default window title. |
 | `icon` | `string` | — | Path relative to the project root. |
 | `window` | `{ width, height, minWidth, minHeight, title, backgroundColor, frame, titleBarStyle, autoHideMenuBar, rememberState }` | 1200×800, `rememberState: true` | Main window. |
-| `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. |
+| `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. §6.1 |
+| `devIndicator` | `boolean \| { position }` | `true` (dev only) | NextOP's badge under `nextop dev`. §6.2 |
 | `singleInstance` | `boolean` | `true` | A second launch focuses the running app (and forwards deep links). |
 | `protocols` | `string[]` | `[]` | Deep-link schemes → `useDeepLink`. |
 | `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. §14.4 |
@@ -240,6 +241,111 @@ export default defineConfig({
 | `autoUpdate` | `boolean \| { checkOnStartup, autoDownload, channel }` | off | Needs `electron-updater` + a `publish` target. Packaged builds only. |
 | `next` | `{ preferredPort, restartOnCrash }` | `3000`, `true` | |
 | `onReady` | `(ctx) => void` | — | `ctx: { config, appOrigin, mainWindow, dev, openWindow(path, opts), extendIpc(fn) }` |
+
+### 6.1 Splash screen
+
+The splash is a small frameless window shown until the Next server is ready and the main window
+has loaded. The default design shows `appName` and a spinner on `window.backgroundColor`. To use
+your own design, pass a complete HTML document:
+
+```ts
+import { defineConfig } from "nextop-app/config"
+
+export default defineConfig({
+    appName: "My App",
+    splash: {
+        width: 420,
+        height: 260,
+        html: `<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  html, body { margin: 0; height: 100%; background: #0b1020; color: #fff;
+               font-family: system-ui, sans-serif; -webkit-app-region: drag; }
+  body { display: grid; place-items: center; }
+  .logo { width: 64px; height: 64px; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .4 } }
+</style></head>
+<body>
+  <svg class="logo" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2">
+    <rect x="3" y="3" width="18" height="18" rx="4" />
+  </svg>
+</body></html>`,
+    },
+})
+```
+
+The splash page is loaded from a `data:` URL in a sandboxed window **with JavaScript disabled**, before
+the Next server exists:
+
+- Use CSS for animation, not scripts.
+- Inline everything. Relative URLs, `/public` files and Next routes don't resolve. Embed images
+  as `data:` URIs or inline SVG.
+- Set `-webkit-app-region: drag` if users should be able to move the frameless window.
+- For a long design, keep the markup in its own module (e.g. `electron/splash.ts` exporting a
+  string) and import it into the config.
+
+`splash: false` turns it off. Without a `splash` key it is shown in production only; the template sets
+`splash: true`, so new apps also show it under `nextop dev`.
+
+### 6.2 Dev indicator
+
+Under `nextop dev` every window shows a small **N** badge in a corner, like Next's own dev
+indicator, with the desktop side Next can't see. Click it for a panel with:
+
+- **Routes:** every App Router route under `app/` (or `src/app/`), read from the folders each time
+  the panel is open, so new pages appear right away. The current route is highlighted. Click a
+  static route to open it; a dynamic one (`[id]`, `[...path]`, `[[...opt]]`) asks for its params
+  first. Route groups are resolved, `api` marks route handlers. There is also a free path field and
+  a Back button. Navigation is a full page load in the same window.
+- **Next server:** origin, process (utility process, or Node process in dev on Windows), uptime,
+  restarts.
+- **This window:** its role (`main` / `internal`) and the capabilities it has.
+- **Recent calls:** the window's IPC calls and the server's `desktop.*` / command calls, newest
+  first, with the error for anything rejected. Rejected or failed calls show up as a red count on
+  the badge. "Why doesn't this work?" is usually answered here (a missing capability, a path
+  outside `allowedRoots`).
+- **Versions** of NextOP, Next, React, Electron, Chromium and Node.
+- **Calls** can be cleared per window (Clear).
+- **Tools:** desktop-side views that Chrome DevTools doesn't have:
+  - **Processes:** CPU and memory of the main process, every window, GPU, utility processes and
+    the Next server (refreshed every 2 s; Turbopack's worker processes aren't counted).
+  - **Windows:** every open window with its role and URL: focus, reload, DevTools, close.
+  - **Store:** view, edit (as JSON), add and delete `useStore` keys; `useSecureStore` shows keys
+    only (values stay encrypted) and can delete them.
+  - **Console:** warnings and errors from all windows and the Next server's stderr in one list.
+    New errors are counted on the badge.
+  - **Deep links:** send `myapp://…` to the app as if the OS had opened it (`useDeepLink`).
+  - **Permissions:** web permission requests (camera, geolocation, …), granted or denied.
+- **Build:** runs `nextop build` from the panel. Pick **Folder (fast)** (`--dir`, an unpacked app
+  to try out) or **Installer** (the full package). The output streams into the panel, a running
+  build can be cancelled, and **Open output folder** opens `release/` (or
+  `build.directories.output`). One build at a time for the whole app; the badge pulses orange
+  while it runs. The dev server keeps running (Next 16 keeps dev output in `.next/dev`).
+- **Settings:** badge corner, default build target, and where the DevTools button opens DevTools
+  (own window, docked right, docked bottom). Saved per app in
+  `<userData>/nextop-dev-indicator.json`, over the config values; **Reset to config** drops them.
+- **Actions:** reload the window, open DevTools, restart the Next server.
+
+It is turned on and off in the config only. Nothing is added to your pages or components:
+
+```ts
+export default defineConfig({
+    devIndicator: true,                           // default
+    // devIndicator: false,                       // hide it
+    // devIndicator: {
+    //     position: "bottom-right",              // or "bottom-left" (default) / "top-left" / "top-right"
+    //     build: false,                          // no Build tab
+    //     buildTarget: "installer",              // preselected build; default "dir"
+    //     devtoolsMode: "right",                 // "detach" (default) / "right" / "bottom"
+    // },
+})
+```
+
+It is never shown in a production build or under `nextop start`. The built-in preload draws it in
+its isolated world, inside a closed shadow root, so page scripts and styles can't see or change it,
+and pages can't call its `nextop:dev:*` channels.
+
+The template turns Next's own badge off in `next.config.mjs` (`devIndicators: false`) so the two
+don't overlap in the same corner. Build and runtime errors still open Next's error overlay.
 
 ---
 
@@ -321,7 +427,8 @@ export function Countdown() {
 ```
 
 **Server** — `createServerCommandClient<typeof commands>()` from `nextop-app/server` (caller
-`'server'`, no streaming yet), see §8.
+`'server'`, `ctx.window` = the window that sent the request, `.stream(input, onEvent)` works the
+same as in the renderer), see §8.
 
 ---
 
@@ -335,13 +442,14 @@ RPC port.
 |---|---|
 | `isNextOPServer()` | `true` inside the NextOP server process (false in plain `next dev` / on the web). |
 | `getRequestRole()` | Role of the window whose request is being handled: `'main'`, `'internal'`, `'unknown'` (not tied to a window), or `null` outside a request. |
+| `getRequestWindowId()` | webContents id of that window (signed like the role, so it can't be forged), or `null`. Also in the `x-nextop-window` request header. |
 | `desktop.app.getVersion()`, `desktop.app.getPath(name)` | |
 | `desktop.clipboard.readText()` / `.writeText(text)` | capability `clipboard` |
 | `desktop.notification.show({ title, body })` | capability `notification` |
-| `desktop.dialog.showOpenDialog / showSaveDialog / showMessageBox` | capability `dialog`; parented to the main window |
+| `desktop.dialog.showOpenDialog / showSaveDialog / showMessageBox` | capability `dialog`; attached to the window that sent the request (the main window outside one) |
 | `desktop.shell.openExternal(url)` | capability `external`; subject to `externalProtocols` |
 | `desktop.window.focusMain()` | capability `window` |
-| `createServerCommandClient<typeof commands>()` | capability `commands` (+ the command's own) |
+| `createServerCommandClient<typeof commands>()` | capability `commands` (+ the command's own); `ctx.window` is the calling window; `.stream()` receives `ctx.emit` events |
 | `openDatabase(fileName = 'app.db')` | `node:sqlite` `DatabaseSync` in `userData` (no native module). `node:sqlite` is still experimental in Node; Node prints a warning once. |
 | `parseInput(schema, value)` | Standard Schema validation for Server Action input. |
 
@@ -384,13 +492,23 @@ Server Actions are HTTP endpoints, callable from any window of the app. With
 `security.serverCallerRole: 'inherit'` (the default) a desktop call made during a request is
 checked against the capabilities of the window that sent it:
 
-- The main process adds `x-nextop-role: <role>.<hmac>` to every request to the app origin, from the
-  window's role and a per-launch key. A page can't set or change it (the header is always replaced).
+- The main process adds `x-nextop-role: <role>.<windowId>.<hmac>` to every request to the app
+  origin: the window's role and its webContents id, signed with a per-launch key. A page can't set
+  or change it (the header is always replaced), so it can neither pick a role nor pose as another
+  window.
 - The server verifies the signature, replaces the header with the plain verified role (or
-  `'unknown'`), and runs the request inside an `AsyncLocalStorage` context.
-- `nextop-app/server` sends that role with every RPC call; the main process applies the role's
-  capabilities. `'unknown'` (service workers, unsigned requests) gets no capabilities.
+  `'unknown'`) plus `x-nextop-window: <id>`, and runs the request inside an `AsyncLocalStorage`
+  context.
+- `nextop-app/server` sends the role and window id with every RPC call. The main process applies
+  the role's capabilities and finds the window: dialogs open on it, commands get it as
+  `ctx.window`. A call whose window has since been closed runs without one; a window whose role
+  no longer matches the signed one is rejected. `'unknown'` (service workers, unsigned requests)
+  gets no capabilities.
 - Code running outside any request (startup code, instrumentation) is trusted.
+
+Don't call `desktop.*` or server commands inside cached code (`'use cache'`, `unstable_cache`):
+a cached result is shared by every window, while the call was made for the one that filled the
+cache.
 
 So an internal window that can't call a command over IPC can't reach it through a Server Action
 either. `serverCallerRole: 'trusted'` restores the 2.0 behaviour (every server call trusted).
@@ -964,7 +1082,7 @@ set `-webkit-app-region: no-drag`. On the web it renders the title without windo
 | `nextop-app/runtime` | `createApp(config)`. | main process |
 | `nextop-app/commands` | `defineCommand`, `CommandContext`, `CommandError`, command types. | anywhere |
 | `nextop-app/commands/client` | `createCommandClient`, `hasDesktopCommands`. | renderer |
-| `nextop-app/server` | `desktop`, `createServerCommandClient`, `getRequestRole`, `isNextOPServer`, `openDatabase`, `parseInput`, `validate`. | Next server |
+| `nextop-app/server` | `desktop`, `createServerCommandClient`, `getRequestRole`, `getRequestWindowId`, `isNextOPServer`, `openDatabase`, `parseInput`, `validate`. | Next server |
 | `nextop-app/proxy` | `createProxy`, `buildContentSecurityPolicy`, `CspConfig`. | `proxy.ts` |
 | `nextop-app/main` | `registerNextOP` (1.x / custom main processes), option types, capability constants. | main process |
 | `nextop-app/preload` | The built-in preload (CommonJS). Used by `createApp`. | — |

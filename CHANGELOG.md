@@ -11,6 +11,9 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
   The template's packaged app went from 700 MB to 355 MB unpacked on Windows; `app.asar` is 30 MB.
 - **asar fuses on:** `onlyLoadAppFromAsar` and `enableEmbeddedAsarIntegrityValidation`. A modified
   `app.asar` refuses to start.
+- Monorepos and linked packages: when Next nests the app inside `.next/standalone/<dir>/` (tracing
+  from a workspace root), `nextop build` / `nextop start` record the folder in
+  `.next/standalone/nextop-server.json` and the server process serves it from there.
 - `nextop build` prints the change in size since the last build and the standalone server's size
   next to the `node_modules` it replaces. `nextop doctor` checks for standalone output, asar and
   `proxy.ts`.
@@ -24,7 +27,40 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
 - **Content Security Policy** (`nextop-app/proxy`, template `proxy.ts`): per-request nonce,
   `'strict-dynamic'`, `object-src 'none'`, `base-uri 'none'`, `frame-ancestors 'none'`. Dev adds
   only `'unsafe-eval'` and the HMR websocket. Extend it with `security.csp`, or `csp: false`.
-- Page-supplied copies of the token and role headers are dropped before the real ones are added.
+- **Server calls know their window.** The signed header now carries the window's webContents id
+  too (`x-nextop-role: <role>.<windowId>.<hmac>`). Dialogs opened from a Server Action attach to
+  the window that sent it, server-called commands get it as `ctx.window` (was `null`), and
+  `getRequestWindowId()` / `x-nextop-window` expose it to server code.
+- **Streaming from server-called commands:** `createServerCommandClient().cmd.stream(input, onEvent)`
+  now receives the command's `ctx.emit` events (`onEvent` was ignored before).
+- Page-supplied copies of the token, role and window headers are dropped before the real ones are added.
+
+### Dev indicator
+- **`devIndicator`** in `nextop.config.ts` (default on, dev only): an **N** badge in every window
+  under `nextop dev`, like Next's indicator, with the Next server (origin, process, uptime,
+  restarts), the App Router routes (current one highlighted; open static routes, fill in the params
+  of dynamic ones, free path field, Back), the window's role and capabilities, recent IPC and server calls (rejections with their
+  error, counted on the badge), versions, and Reload / DevTools / Restart server. Configured only
+  in the config, nothing added to pages: the built-in preload draws it in a closed shadow root and
+  its `nextop:dev:*` channels exist only in dev and aren't reachable from pages.
+- **Build** tab: runs `nextop build` (folder `--dir` or installer) from the panel with live output,
+  cancel and "Open output folder"; `devIndicator.build` / `buildTarget` in the config.
+- **Tools** tab: Processes (CPU / memory of main, windows, GPU, the Next server), Windows (focus,
+  reload, DevTools, close), Store (view / edit `useStore`, `useSecureStore` keys), Console (warnings
+  and errors of all windows and the server, counted on the badge), Deep links (send a link as if
+  the OS opened it), Permissions (web permission requests and decisions).
+- **Settings** tab: badge corner, default build target and DevTools dock mode
+  (`devIndicator.devtoolsMode`), saved per app in userData over the config (Reset to config).
+  Calls can be cleared per window.
+- `nextop dev` restarts Electron when a linked `nextop-app` (npm link) is rebuilt.
+- Template: `devIndicators: false` in `next.config.mjs` (Next's badge sat in the same corner).
+- `registerNextOP` option `onIpcCall` reports every IPC message on a NextOP channel.
+
+### Fixes
+- Windows dev: no more empty terminal window next to the app. Electron's processes have no console,
+  so the `node` workers Turbopack starts (PostCSS, loaders) each opened one. Under `nextop dev` on
+  Windows the Next server now runs in a Node process with a hidden console that its workers
+  inherit. Production and other platforms still use the utility process.
 
 ### Dependencies
 - Next.js 16.5.1, React 19.3.1 (template and library).
@@ -33,15 +69,19 @@ Packaging and the last links of the security model. See [MIGRATION.md](MIGRATION
 - DOCS.md rewritten around the 2.x architecture (one diagram, the three channels between main
   process, server process and renderer); the 1.x setup moved to a "Legacy / 1.x" chapter.
 - Code samples live in `docs/examples/` and are type-checked in CI.
-- e2e: 26 checks (CSP, nonce, injected markup blocked, Server Action roles). New
+- e2e: 28 checks (CSP, nonce, injected markup blocked, Server Action roles). New
   `node e2e/run.mjs --packaged` runs them against the packaged app; CI runs dev and packaged e2e on
   Windows, macOS and Linux (packaged: on pushes, weekly and on demand).
-- Unit tests for role signing and the CSP builder (25 in total).
+- Unit tests for role signing and the CSP builder (28 in total with the dev indicator's).
 - Demo page: the "Open this page inside the desktop app" hint no longer causes a hydration error.
+- DOCS.md §6.1: customizing the splash screen (`splash.html`) and what its page can't do. §6.2:
+  the dev indicator.
+- e2e: the hydration check reads console errors (Next's badge is off in the template), plus dev
+  indicator checks (shown in dev, absent when packaged, unreachable from pages). Unit tests for the
+  indicator's settings and call log.
 
 ### Still open (planned for 2.2)
-- Named windows with their own capabilities, streaming from server-called commands, SQLite
-  migrations, file logging and crash reports.
+- Named windows with their own capabilities, SQLite migrations, file logging and crash reports.
 
 ## 2.0.0 — `nextop-app` / `create-nextop-app`
 

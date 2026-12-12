@@ -87,7 +87,8 @@ try {
     if (process.platform === 'linux') args.push('--no-sandbox')
     electron = spawn(binary, args, {
         cwd: app,
-        env: packaged ? { ...process.env } : { ...process.env, NODE_ENV: 'development' },
+        // NEXTOP_NODE as `nextop dev` sets it (Windows runs the dev server under Node).
+        env: packaged ? { ...process.env } : { ...process.env, NODE_ENV: 'development', NEXTOP_NODE: process.execPath },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
     })
@@ -107,7 +108,7 @@ try {
     execSync(`node "${path.join(repo, 'e2e', 'checks.mjs')}"`, {
         cwd: repo,
         stdio: 'inherit',
-        env: { ...process.env, NEXTOP_CDP: `http://127.0.0.1:${port}` },
+        env: { ...process.env, NEXTOP_CDP: `http://127.0.0.1:${port}`, ...(packaged ? { NEXTOP_E2E_PACKAGED: "1" } : {}) },
     })
 } catch (error) {
     console.error(error instanceof Error ? error.message : error)

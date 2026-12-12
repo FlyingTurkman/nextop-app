@@ -66,5 +66,7 @@ export function createJsonStore<V = unknown>(file: string) {
         set: (key: string, value: V) => update((store) => { store[key] = value; return true }),
         remove: (key: string) => update((store) => { delete store[key]; return true }),
         clear: () => withFileLock(file, async () => { await writeJsonFileAtomic(file, {}); return true }),
+        /** Every entry (dev indicator's store viewer). */
+        all: () => withFileLock(file, read),
     }
 }

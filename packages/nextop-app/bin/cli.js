@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 
 import { spawn, execSync } from 'child_process'
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, watch as watch_, writeFileSync } from 'fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, watch as watch_, writeFileSync } from 'fs'
 import { createRequire } from 'module'
 import path from 'path'
 
 
 function devEnv() {
-  return { ...process.env, NEXTOP_RUNTIME: 'true', NODE_ENV: 'development' }
+  // NEXTOP_NODE: on Windows the dev Next server runs under this Node (hidden console, see createApp).
+  return { ...process.env, NEXTOP_RUNTIME: 'true', NODE_ENV: 'development', NEXTOP_NODE: process.execPath }
 }
 
 /** The project's own Electron binary (the `electron` package exports its path), or null. */
@@ -171,6 +172,45 @@ function runElectron(root, env, { watch }) {
     const file = path.join(root, name)
     if (existsSync(file)) watch_(file, () => onChange(name))
   }
+
+  watchLinkedNextOP(root, () => {
+    log('nextop-app (linked) rebuilt — restarting Electron…')
+    restarting = true
+    killTree(current)
+  })
+}
+
+/**
+ * When nextop-app is linked into the app (npm link / file:, i.e. working on the framework), a
+ * rebuild of its dist/ must restart Electron: the main process loads the runtime once at startup,
+ * while pages already pick up the new preload on reload, so the two would otherwise mismatch.
+ */
+function watchLinkedNextOP(root, restart) {
+  let packageDir
+  try {
+    packageDir = realpathSync(path.join(root, 'node_modules', 'nextop-app'))
+  } catch {
+    return
+  }
+  if (packageDir.startsWith(realpathSync(path.join(root, 'node_modules')) + path.sep)) return // a normal install
+
+  const distDir = path.join(packageDir, 'dist')
+  // `npm run build` wipes dist and compiles the lib, then the preload: wait until both are back.
+  const ready = () => existsSync(path.join(distDir, 'runtime', 'index.js')) && existsSync(path.join(distDir, 'preload', 'index.js'))
+  let timer = null
+  const schedule = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => (ready() ? restart() : schedule()), 1500)
+  }
+  try {
+    // Watch the package folder (dist itself is deleted and recreated by the build).
+    watch_(packageDir, { recursive: true }, (_event, file) => {
+      if (file && /^dist([\\/]|$)/.test(String(file))) schedule()
+    })
+    log(`Watching linked nextop-app (${packageDir}) — Electron restarts when it is rebuilt.`)
+  } catch {
+    // Recursive watching unsupported (older Linux Node): skip, restart by hand.
+  }
 }
 
 function formatBytes(bytes) {
@@ -200,9 +240,17 @@ const NEXT_RUNTIME_PACKAGES = ['next', '@next', 'react', 'react-dom', 'scheduler
  */
 function prepareStandalone(root) {
   const standalone = path.join(root, '.next', 'standalone')
-  if (!existsSync(path.join(standalone, '.next', 'required-server-files.json'))) return false
-  cpSync(path.join(root, '.next', 'static'), path.join(standalone, '.next', 'static'), { recursive: true })
-  if (existsSync(path.join(root, 'public'))) cpSync(path.join(root, 'public'), path.join(standalone, 'public'), { recursive: true })
+  const info = readJson(path.join(root, '.next', 'required-server-files.json'))
+  if (!info || !existsSync(standalone)) return false
+  // In a monorepo (or with a linked package outside the app) Next traces from the workspace root
+  // and nests the app: .next/standalone/<relativeAppDir>/server.js.
+  const relativeAppDir = (info.relativeAppDir ?? '').split(path.sep).join('/')
+  const appDir = path.join(standalone, relativeAppDir)
+  if (!existsSync(path.join(appDir, '.next', 'required-server-files.json'))) return false
+  cpSync(path.join(root, '.next', 'static'), path.join(appDir, '.next', 'static'), { recursive: true })
+  if (existsSync(path.join(root, 'public'))) cpSync(path.join(root, 'public'), path.join(appDir, 'public'), { recursive: true })
+  // Read by the server process (runtime/serverProcess) to find the app inside the standalone folder.
+  writeFileSync(path.join(standalone, 'nextop-server.json'), JSON.stringify({ appDir: relativeAppDir }, null, 2))
   return true
 }
 

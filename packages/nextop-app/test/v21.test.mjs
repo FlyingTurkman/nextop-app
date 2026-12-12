@@ -2,45 +2,54 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-    signRole, verifyRole, resolveRequestRole, NEXTOP_ROLE_HEADER, UNKNOWN_ROLE,
+    signCaller, verifyCaller, resolveRequestCaller, NEXTOP_ROLE_HEADER, NEXTOP_WINDOW_HEADER, UNKNOWN_ROLE,
 } from '../dist/runtime/requestGuard.js'
 import { buildContentSecurityPolicy, readCspConfig } from '../dist/proxy/csp.js'
 
 const KEY = 'a'.repeat(64)
 
-test('role header: sign + verify round trip', () => {
+test('caller header: sign + verify round trip (role + window id)', () => {
     for (const role of ['main', 'internal', 'settings-window']) {
-        assert.equal(verifyRole(signRole(role, KEY), KEY), role)
+        assert.deepEqual(verifyCaller(signCaller(role, 7, KEY), KEY), { role, windowId: 7 })
     }
+    assert.deepEqual(verifyCaller(signCaller('unknown', null, KEY), KEY), { role: 'unknown', windowId: null })
 })
 
-test('role header: forged, foreign-key and malformed values are rejected', () => {
-    const signed = signRole('internal', KEY)
-    // A page claiming a better role with the old signature.
-    assert.equal(verifyRole(signed.replace(/^internal/, 'main'), KEY), null)
-    assert.equal(verifyRole(signRole('main', 'b'.repeat(64)), KEY), null)
-    for (const value of [undefined, '', 'main', '.abc', 'main.', ['main.x'], 'ma in.' + 'f'.repeat(64)]) {
-        assert.equal(verifyRole(value, KEY), null, JSON.stringify(value))
+test('caller header: forged, foreign-key and malformed values are rejected', () => {
+    const signed = signCaller('internal', 3, KEY)
+    // A page claiming a better role, or another window, with the old signature.
+    assert.equal(verifyCaller(signed.replace(/^internal/, 'main'), KEY), null)
+    assert.equal(verifyCaller(signed.replace('.3.', '.4.'), KEY), null)
+    assert.equal(verifyCaller(signCaller('main', 1, 'b'.repeat(64)), KEY), null)
+    for (const value of [undefined, '', 'main', '.abc', 'main.', 'main.1', ['main.1.x'], 'ma in.1.' + 'f'.repeat(64),
+        'main.01.' + 'f'.repeat(64), 'main.-1.' + 'f'.repeat(64), 'main.1.2.' + 'f'.repeat(64)]) {
+        assert.equal(verifyCaller(value, KEY), null, JSON.stringify(value))
     }
-    assert.throws(() => signRole('bad role', KEY))
+    assert.throws(() => signCaller('bad role', 1, KEY))
+    assert.throws(() => signCaller('main', -1, KEY))
+    assert.throws(() => signCaller('main', 1.5, KEY))
 })
 
-test('role header: the server only ever sees a verified role', () => {
-    const headers = { [NEXTOP_ROLE_HEADER]: signRole('internal', KEY) }
-    assert.equal(resolveRequestRole(headers, KEY), 'internal')
+test('caller header: the server only ever sees a verified role and window', () => {
+    const headers = { [NEXTOP_ROLE_HEADER]: signCaller('internal', 12, KEY), [NEXTOP_WINDOW_HEADER]: '1' }
+    assert.deepEqual(resolveRequestCaller(headers, KEY), { role: 'internal', windowId: 12 })
     assert.equal(headers[NEXTOP_ROLE_HEADER], 'internal')
+    assert.equal(headers[NEXTOP_WINDOW_HEADER], '12')
 
-    const forged = { [NEXTOP_ROLE_HEADER]: 'main' }
-    assert.equal(resolveRequestRole(forged, KEY), UNKNOWN_ROLE)
+    // A page-supplied window header never survives.
+    const forged = { [NEXTOP_ROLE_HEADER]: 'main', [NEXTOP_WINDOW_HEADER]: '1' }
+    assert.deepEqual(resolveRequestCaller(forged, KEY), { role: UNKNOWN_ROLE, windowId: null })
     assert.equal(forged[NEXTOP_ROLE_HEADER], UNKNOWN_ROLE)
+    assert.equal(NEXTOP_WINDOW_HEADER in forged, false)
 
     const missing = {}
-    assert.equal(resolveRequestRole(missing, KEY), UNKNOWN_ROLE)
+    assert.deepEqual(resolveRequestCaller(missing, KEY), { role: UNKNOWN_ROLE, windowId: null })
 
-    // Without a key (no role signing) the header is dropped and there is no role.
-    const legacy = { [NEXTOP_ROLE_HEADER]: 'main' }
-    assert.equal(resolveRequestRole(legacy, undefined), null)
+    // Without a key (no role signing) the headers are dropped and there is no caller.
+    const legacy = { [NEXTOP_ROLE_HEADER]: 'main', [NEXTOP_WINDOW_HEADER]: '1' }
+    assert.equal(resolveRequestCaller(legacy, undefined), null)
     assert.equal(NEXTOP_ROLE_HEADER in legacy, false)
+    assert.equal(NEXTOP_WINDOW_HEADER in legacy, false)
 })
 
 const directives = (policy) => Object.fromEntries(policy.split('; ').map((d) => {

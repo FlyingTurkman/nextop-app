@@ -15,7 +15,7 @@ import path from "path"
 import { AsyncLocalStorage } from "async_hooks"
 import { createRequire } from "module"
 import { pathToFileURL } from "url"
-import { createRequestGuard, resolveRequestRole } from "./requestGuard.js"
+import { createRequestGuard, resolveRequestCaller } from "./requestGuard.js"
 
 type StartMessage = {
     type: "start"
@@ -31,17 +31,33 @@ type ParentPort = {
     on: (event: "message", listener: (message: { data: any }) => void) => void
 }
 
-/** Per-request context read by `nextop-app/server` (getRequestRole, role-aware RPC). */
-export type RequestContext = { role: string | null }
+/** Per-request context read by `nextop-app/server` (getRequestRole / getRequestWindowId, RPC). */
+export type RequestContext = { role: string | null, windowId: number | null }
 const REQUEST_CONTEXT_KEY = Symbol.for("nextop.server.requestContext")
 const requestContext = new AsyncLocalStorage<RequestContext>()
 ;(globalThis as unknown as Record<symbol, unknown>)[REQUEST_CONTEXT_KEY] = requestContext
 
-const parentPort = (process as unknown as { parentPort?: ParentPort }).parentPort
-if (!parentPort) {
-    throw new Error("NextOP: serverProcess must be started with Electron's utilityProcess.fork().")
+/**
+ * The channel to the main process: Electron's parentPort in a utility process, or the Node IPC
+ * channel when createApp started a Node child instead (dev on Windows, see `forkServerProcess`).
+ */
+function connectParent(): ParentPort {
+    const parentPort = (process as unknown as { parentPort?: ParentPort }).parentPort
+    if (parentPort) return parentPort
+    if (typeof process.send === "function") {
+        // Don't outlive the app if Electron goes away without killing us.
+        process.on("disconnect", () => process.exit(0))
+        return {
+            postMessage: (message) => { if (process.connected) process.send!(message) },
+            on: (_event, listener) => { process.on("message", (data) => listener({ data })) },
+        }
+    }
+    throw new Error("NextOP: serverProcess must be started by createApp (utilityProcess.fork or child_process.fork).")
 }
-const port: ParentPort = parentPort
+const port: ParentPort = connectParent()
+// nextop-app/server reads the port from here. A global (not process.send) so that Next's own
+// worker processes, which have an IPC channel of their own, never mistake it for ours.
+;(globalThis as unknown as Record<symbol, unknown>)[Symbol.for("nextop.server.parentPort")] = port
 
 type NextFactory = (options: Record<string, unknown>) => any
 
@@ -54,13 +70,28 @@ async function loadNext(baseDir: string): Promise<NextFactory> {
 }
 
 /**
+ * Where the app sits inside `.next/standalone`: the root, or `<relativeAppDir>` when Next traced
+ * from a workspace root (monorepos, linked packages). Written by `nextop build` / `nextop start`.
+ */
+function standaloneAppDir(standaloneRoot: string): string {
+    try {
+        const { appDir } = JSON.parse(fs.readFileSync(path.join(standaloneRoot, "nextop-server.json"), "utf8"))
+        if (typeof appDir === "string" && !appDir.split(/[\\/]/).includes("..")) return appDir
+    } catch {
+        // No marker: a single-package app, served from the standalone root.
+    }
+    return ""
+}
+
+/**
  * The `next()` options for this launch. Production prefers `.next/standalone` when the app was
  * built with `output: 'standalone'`; its server config comes from required-server-files.json,
  * exactly like the generated standalone server.js does.
  */
 function resolveServer(dir: string, dev: boolean): { baseDir: string, options: Record<string, unknown> } {
     if (!dev) {
-        const standaloneDir = path.join(dir, ".next", "standalone")
+        const standaloneRoot = path.join(dir, ".next", "standalone")
+        const standaloneDir = path.join(standaloneRoot, standaloneAppDir(standaloneRoot))
         const serverFiles = path.join(standaloneDir, ".next", "required-server-files.json")
         if (fs.existsSync(serverFiles)) {
             const { config } = JSON.parse(fs.readFileSync(serverFiles, "utf8"))
@@ -105,13 +136,14 @@ async function start({ dir, dev, token, roleKey, preferredPort }: StartMessage) 
         const verdict = guard.checkRequest(req.headers)
         if (!verdict.ok) {
             res.writeHead(403, { "content-type": "text/plain" })
-            res.end(`Forbidden: ${verdict.reason}`)
+            // Typically someone opening the address in a browser: only the app's own windows get in.
+            res.end(`Forbidden: ${verdict.reason}.\n\nThis server belongs to a NextOP desktop app and only answers its windows. Open the app instead of the browser.\n`)
             return
         }
         // Server Actions / Route Handlers run inside this context, so desktop calls they make are
         // checked against the capabilities of the window that sent the request.
-        const role = resolveRequestRole(req.headers, roleKey)
-        requestContext.run({ role }, () => handler(req, res))
+        const caller = resolveRequestCaller(req.headers, roleKey)
+        requestContext.run({ role: caller?.role ?? null, windowId: caller?.windowId ?? null }, () => handler(req, res))
     })
     // Registered before Next attaches its own upgrade handler, so it runs first.
     server.on("upgrade", (req, socket) => {
@@ -121,6 +153,25 @@ async function start({ dir, dev, token, roleKey, preferredPort }: StartMessage) 
     boundPort = await listen(server, preferredPort)
     port.postMessage({ type: "ready", port: boundPort, standalone: baseDir !== dir })
 }
+
+// CPU / memory of this process for the dev indicator's Processes view (CPU % since the last sample).
+let lastCpu = process.cpuUsage()
+let lastCpuAt = Date.now()
+port.on("message", ({ data }) => {
+    if (data?.type !== "stats") return
+    const cpu = process.cpuUsage(lastCpu)
+    const now = Date.now()
+    const elapsedMs = Math.max(1, now - lastCpuAt)
+    lastCpu = process.cpuUsage()
+    lastCpuAt = now
+    port.postMessage({
+        type: "stats-result",
+        id: data.id,
+        pid: process.pid,
+        rssKB: Math.round(process.memoryUsage().rss / 1024),
+        cpu: Math.round(((cpu.user + cpu.system) / 1000 / elapsedMs) * 1000) / 10,
+    })
+})
 
 port.on("message", ({ data }) => {
     if (data?.type !== "start") return

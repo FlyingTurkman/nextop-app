@@ -18,16 +18,24 @@ Both packages are at `2.1.0` (see `CHANGELOG.md`; upgrading: `MIGRATION.md`). Th
   everything lives in `nextop.config.ts` (`defineConfig` from `nextop-app/config`).
 - **Next server in a `utilityProcess`** (`src/runtime/serverProcess.ts`), not the main process. It binds
   `127.0.0.1`, guards Host + `x-nextop-token` (`src/runtime/requestGuard.ts`, pure) and is restarted
-  on crash (max 3 per 60s, same port, windows reloaded). Production serves `.next/standalone`
+  on crash (max 3 per 60s, same port, windows reloaded). Exception: `nextop dev` on Windows forks it
+  as a plain Node child (`NEXTOP_NODE`, `windowsHide`) so Turbopack's `node` workers inherit a hidden
+  console instead of each opening a terminal window; `serverProcess` exposes its port on
+  `Symbol.for('nextop.server.parentPort')` for `nextop-app/server`. Production serves `.next/standalone`
   (`output: 'standalone'`, from inside `app.asar`); falls back to `next({ dir })` without it.
-- **Window roles on server requests (2.1):** main signs `x-nextop-role: <role>.<hmac>` (per-launch
+- **Window roles on server requests (2.1):** main signs `x-nextop-role: <role>.<windowId>.<hmac>` (per-launch
   `roleKey`) in `onBeforeSendHeaders`; the server verifies it (`resolveRequestRole`), runs the request
   in an `AsyncLocalStorage` (`Symbol.for('nextop.server.requestContext')`), and `nextop-app/server`
-  sends the role with every RPC. `serverRpcMethods` checks `SERVER_METHOD_CAPABILITIES` for that role
+  sends role + windowId with every RPC (`getRequestWindowId()`; dialogs parent to that window,
+  server commands get `ctx.window`; `.stream()` events come back as `rpc-event`). `serverRpcMethods` checks `SERVER_METHOD_CAPABILITIES` for that role
   (`security.serverCallerRole`, default `'inherit'`; `null` role = outside a request = trusted).
 - **CSP (2.1):** `nextop-app/proxy` (`createProxy`, Next 16 proxy) + pure `src/proxy/csp.ts`. Nonce +
   `'strict-dynamic'`; config reaches the server as env `NEXTOP_CSP`. Needs dynamic rendering (template
   root layout calls `await connection()`).
+- **Dev indicator (2.1):** `devIndicator` config; the preload draws the badge (closed shadow root,
+  after `load`) and talks to `nextop:dev:*` channels registered by `src/runtime/devIndicator.ts`
+  only in dev. Its call log comes from `registerNextOP`'s `onIpcCall` and server RPCs. Template has
+  `devIndicators: false` in next.config, so e2e reads hydration errors from the console instead.
 - **Built-in preload** (`src/preload/index.ts`, compiled to CommonJS by `tsconfig.preload.json`,
   because sandboxed preloads can't be ESM). New framework channels go into its allowlists.
 - **Capabilities** (`src/main/capabilities.ts`, pure): each IPC channel maps to a capability
@@ -42,10 +50,10 @@ Both packages are at `2.1.0` (see `CHANGELOG.md`; upgrading: `MIGRATION.md`). Th
 - **Tooling:** `nextop dev` (watch + restart), `start`, `build` (electron-builder ^26 with
   `electronFuses`, size report), `doctor`, `add`. `scripts/build.mjs` builds lib + preload.
 - **E2E:** `e2e/run.mjs` packs the lib, scaffolds the template into a temp dir and runs
-  `e2e/checks.mjs` (26 CDP checks, Node built-ins only); `--packaged` runs them against
+  `e2e/checks.mjs` (28 CDP checks, Node built-ins only); `--packaged` runs them against
   `nextop build --dir`. CI: dev e2e on Windows/macOS/Linux, packaged e2e on pushes/weekly.
 - **Docs samples:** `docs/examples/*` are the code blocks of DOCS.md, type-checked in CI (`docs-examples` job).
-- Planned for 2.2: named windows, streaming from server-called commands, SQLite migrations, logging/crash reports.
+- Planned for 2.2: named windows, SQLite migrations, logging/crash reports.
 
 ## Monorepo Layout
 

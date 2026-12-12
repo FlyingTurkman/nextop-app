@@ -58,6 +58,11 @@ packaging and runs without a CSP. One behaviour change applies right away:
    packages, remove it from the exclusion. `nextop build` now assembles `.next/standalone` and
    prints its size next to the full `node_modules` it replaces.
 
+   **Dev indicator:** 2.1 shows NextOP's own badge in the bottom-left corner under `nextop dev`
+   (`devIndicator` in `nextop.config.ts`, DOCS §6.2). Next's badge sits in the same corner; add
+   `devIndicators: false` to `next.config.mjs`, or move ours with
+   `devIndicator: { position: "bottom-right" }`.
+
 4. **Content Security Policy** — add `proxy.ts` at the project root:
 
    ```ts

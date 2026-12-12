@@ -13,7 +13,7 @@ import {
     type Capability, type CapabilityConfig, type WindowRole,
 } from "./capabilities.js"
 import { runCommand, type CommandRegistry } from "../commands/index.js"
-import { NEXTOP_ROLE_HEADER, UNKNOWN_ROLE, signRole } from "../runtime/requestGuard.js"
+import { NEXTOP_ROLE_HEADER, NEXTOP_WINDOW_HEADER, UNKNOWN_ROLE, signCaller } from "../runtime/requestGuard.js"
 import {
     DEFAULT_EXTERNAL_PROTOCOLS, hydrateMenuTemplate, isAllowedExternalUrl, isAppUrl,
     isLoopbackHttpUrl, pickRendererWindowOptions, resolveFsPath, resolveInternalWindowUrl, toOrigin,
@@ -21,7 +21,7 @@ import {
 } from "./security.js"
 
 export type { FsAccessMode } from "./security.js"
-export { NEXTOP_ROLE_HEADER, UNKNOWN_ROLE } from "../runtime/requestGuard.js"
+export { NEXTOP_ROLE_HEADER, NEXTOP_WINDOW_HEADER, UNKNOWN_ROLE } from "../runtime/requestGuard.js"
 export type { Capability, BuiltinCapability, CapabilityConfig, WindowRole } from "./capabilities.js"
 export { BUILTIN_CAPABILITIES, DEFAULT_CAPABILITIES, DEFAULT_INTERNAL_CAPABILITIES } from "./capabilities.js"
 
@@ -70,8 +70,9 @@ export type NextOPOptions = {
     serverToken?: string
     /**
      * Per-launch key for the `x-nextop-role` header (requires `serverToken`). Every request to the
-     * app origin then carries the sending window's role, HMAC-signed with this key, so the server
-     * can run Server Actions with that window's capabilities. Requests without a window get "unknown".
+     * app origin then carries the sending window's role and webContents id, HMAC-signed with this
+     * key, so the server can run Server Actions with that window's capabilities and the main process
+     * knows which window a server call is for. Requests without a window get "unknown".
      */
     roleKey?: string
     /** Preload script for internal windows (`open-internal-window`). Without it they get no `window.desktop`. */
@@ -100,6 +101,22 @@ export type NextOPOptions = {
     getWindowRole?: (contents: WebContents) => WindowRole
     /** Registers extra channels through the same origin + capability checks (used by the runtime and plugins). */
     extend?: (api: NextOPExtensionApi) => void
+    /** Called after every IPC message on a NextOP channel, allowed or rejected (the dev indicator's log). */
+    onIpcCall?: (call: IpcCallRecord) => void
+    /** Called for every web permission request with the decision (the dev indicator's log). */
+    onPermissionRequest?: (request: { permission: string, origin: string, granted: boolean, sender: WebContents }) => void
+}
+
+/** One IPC message as seen by registerNextOP's channel wrappers. */
+export type IpcCallRecord = {
+    channel: string
+    sender: WebContents
+    /** What the call was about, where the channel alone doesn't say (the command name). */
+    detail?: string
+    ok: boolean
+    /** Rejection or handler error message. */
+    error?: string
+    durationMs: number
 }
 
 /** Channel registration helpers handed to `extend`. */
@@ -223,20 +240,47 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
         }
     }
 
+    const report = (channel: string, sender: WebContents, args: unknown[], started: number, error?: unknown) => {
+        if (!options.onIpcCall) return
+        try {
+            options.onIpcCall({
+                channel,
+                ...(channel === 'nextop:command' && typeof args[0] === 'string' ? { detail: args[0] } : {}),
+                sender,
+                ok: error === undefined,
+                ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }),
+                durationMs: Date.now() - started,
+            })
+        } catch {
+            // A broken observer must never break IPC.
+        }
+    }
+
     const handle = (channel: string, listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown) => {
-        ipcMain.handle(channel, (event, ...args) => {
-            assertTrustedSender(event, channel)
-            return listener(event, ...args)
+        ipcMain.handle(channel, async (event, ...args) => {
+            const started = Date.now()
+            try {
+                assertTrustedSender(event, channel)
+                const value = await listener(event, ...args)
+                report(channel, event.sender, args, started)
+                return value
+            } catch (error) {
+                report(channel, event.sender, args, started, error)
+                throw error
+            }
         })
         disposers.push(() => ipcMain.removeHandler(channel))
     }
 
     const on = (channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void) => {
         const wrapped = (event: IpcMainEvent, ...args: any[]) => {
+            const started = Date.now()
             try {
                 assertTrustedSender(event, channel)
                 listener(event, ...args)
+                report(channel, event.sender, args, started)
             } catch (error) {
+                report(channel, event.sender, args, started, error)
                 console.error(error instanceof Error ? error.message : error)
             }
         }
@@ -265,7 +309,9 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
     const permissionSession: Session = mainWindow?.webContents.session ?? electronSession.defaultSession
     permissionSession.setPermissionRequestHandler((contents, permission, callback, details) => {
         const origin = details?.requestingUrl ?? contents.getURL()
-        callback(webPermissions.includes(permission) && isTrustedUrl(origin))
+        const granted = webPermissions.includes(permission) && isTrustedUrl(origin)
+        try { options.onPermissionRequest?.({ permission, origin, granted, sender: contents }) } catch { /* observer only */ }
+        callback(granted)
     })
     permissionSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
         webPermissions.includes(permission) && isTrustedUrl(requestingOrigin))
@@ -290,14 +336,14 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
                 const requestHeaders: Record<string, string> = {}
                 for (const [name, value] of Object.entries(details.requestHeaders)) {
                     const lower = name.toLowerCase()
-                    if (lower !== NEXTOP_TOKEN_HEADER && lower !== NEXTOP_ROLE_HEADER) requestHeaders[name] = value
+                    if (lower !== NEXTOP_TOKEN_HEADER && lower !== NEXTOP_ROLE_HEADER && lower !== NEXTOP_WINDOW_HEADER) requestHeaders[name] = value
                 }
                 requestHeaders[NEXTOP_TOKEN_HEADER] = token
                 if (roleKey) {
-                    // Always overwritten, so a page can't pick its own role.
+                    // Always overwritten, so a page can't pick its own role or pose as another window.
                     const contents = details.webContents
-                    const role = contents && !contents.isDestroyed() ? roleOf(contents) : UNKNOWN_ROLE
-                    requestHeaders[NEXTOP_ROLE_HEADER] = signRole(role, roleKey)
+                    const live = contents && !contents.isDestroyed() ? contents : null
+                    requestHeaders[NEXTOP_ROLE_HEADER] = signCaller(live ? roleOf(live) : UNKNOWN_ROLE, live ? live.id : null, roleKey)
                 }
                 callback({ requestHeaders })
             } else {

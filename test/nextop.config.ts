@@ -17,8 +17,12 @@ export default defineConfig({
         rememberState: true,   // restore last position/size
     },
 
-    // Shown while the Next server starts (production only by default).
+    // Shown while the Next server starts. Customize with { html, width, height }, or false.
     splash: true,
+
+    // Badge in the corner during `nextop dev`: routes, recent IPC calls, server, build button, settings.
+    // Never shown in production. false to hide, or { position, build: false, buildTarget: "installer" }.
+    devIndicator: true,
 
     // Custom URL scheme(s) for deep links, read with useDeepLink():
     // protocols: ["myapp"],

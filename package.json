@@ -8,8 +8,10 @@
   "type": "commonjs",
   "main": "index.js",
   "scripts": {
-    "build": "npm run build --workspaces",
-    "dev": "npm run dev --workspaces",
+    "build": "npm run build --prefix packages/nextop-app && npm run build --prefix packages/create-nextop-app",
+    "dev": "npm run dev --prefix test",
+    "test": "npm test --prefix packages/nextop-app",
+    "e2e": "node e2e/run.mjs",
     "build-dev": "node scripts/build-dev.mjs"
   },
   "dependencies": {

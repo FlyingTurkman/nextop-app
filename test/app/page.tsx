@@ -3,6 +3,7 @@
 import Image from 'next/image'
 import Link from 'nextop-app/link'
 import type { ReactNode } from 'react'
+import nextopPackage from 'nextop-app/package.json'
 
 export default function Page() {
     return (
@@ -16,7 +17,7 @@ export default function Page() {
                     <span className="flex h-5 w-5 items-center justify-center rounded-md bg-accent text-[10px] font-black text-black">N</span>
                     <span className="font-mono text-xs tracking-wide text-white/50">nextop / app</span>
                 </div>
-                <span className="font-mono text-xs text-white/35">v1</span>
+                <span className="font-mono text-xs text-white/35">v{nextopPackage.version}</span>
             </header>
 
             <main className="relative z-10 mx-auto w-full max-w-5xl px-5 pb-16 pt-6 sm:pt-12">

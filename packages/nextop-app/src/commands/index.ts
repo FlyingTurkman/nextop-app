@@ -43,7 +43,10 @@ export type CommandCaller = WindowRole | "server"
 export type CommandContext<Event = never> = {
     /** Caller kind. */
     caller: CommandCaller
-    /** The calling window (null when called from the server). */
+    /**
+     * The calling window. From the server: the window whose request is being handled (signed by the
+     * main process); null outside a request or when that window is gone.
+     */
     window: BrowserWindow | null
     /** Sends a progress/stream event to the caller (`client.cmd.stream(input, onEvent)`). */
     emit: (event: Event) => void

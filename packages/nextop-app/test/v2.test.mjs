@@ -83,8 +83,12 @@ test('request guard: host + token', () => {
     assert.equal(guard.checkRequest({ host: '127.0.0.1:3000' }).ok, false, 'no token')
     assert.equal(guard.checkRequest({ host: '127.0.0.1:3000', 'x-nextop-token': 'wrong-token!' }).ok, false)
     assert.equal(guard.checkRequest({ host: 'evil.com', 'x-nextop-token': 'secret-token' }).ok, false, 'DNS rebinding')
-    assert.equal(guard.checkUpgrade({ host: 'localhost:3000' }).ok, true)
-    assert.equal(guard.checkUpgrade({ host: 'evil.com:3000' }).ok, false)
+    assert.equal(guard.checkUpgrade({ host: 'localhost:3000', origin: 'http://localhost:3000' }).ok, true)
+    assert.equal(guard.checkUpgrade({ host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' }).ok, true)
+    assert.equal(guard.checkUpgrade({ host: 'evil.com:3000', origin: 'http://127.0.0.1:3000' }).ok, false)
+    // A page in a browser (any other origin) can't open the dev server's WebSocket.
+    assert.equal(guard.checkUpgrade({ host: '127.0.0.1:3000', origin: 'https://evil.example' }).ok, false)
+    assert.equal(guard.checkUpgrade({ host: '127.0.0.1:3000' }).ok, false)
     assert.equal(createRequestGuard(() => 3000).checkRequest({ host: '127.0.0.1:3000' }).ok, true, 'token optional')
 })
 

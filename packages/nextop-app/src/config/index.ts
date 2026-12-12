@@ -48,6 +48,17 @@ export type SplashConfig = {
     height?: number
 }
 
+export type DevIndicatorConfig = {
+    /** Corner of the window. Default "bottom-left" (where Next's own indicator sits). */
+    position?: "bottom-left" | "bottom-right" | "top-left" | "top-right"
+    /** Build tab (runs `nextop build` from the panel). Default true. */
+    build?: boolean
+    /** Preselected build: "dir" = unpacked app folder (fast), "installer" = full package. Default "dir". */
+    buildTarget?: "dir" | "installer"
+    /** Where the panel's DevTools button opens DevTools. Default "detach" (own window). */
+    devtoolsMode?: "detach" | "right" | "bottom"
+}
+
 /** A path, or an Electron app path name resolved at runtime (e.g. "userData", "documents"). */
 export type RootPath = string
 
@@ -120,6 +131,12 @@ export type NextOPConfig = {
     window?: WindowConfig
     /** Splash window while the Next server starts. Default true (false in dev). */
     splash?: boolean | SplashConfig
+    /**
+     * NextOP's dev indicator: a badge in every window under `nextop dev` with the server, the
+     * window's role and capabilities, recent IPC calls and quick actions. Never shown in production.
+     * Default true. Pair it with `devIndicators: false` in next.config so Next's badge doesn't overlap.
+     */
+    devIndicator?: boolean | DevIndicatorConfig
     /** Prevent a second instance; focus the running one instead. Default true. */
     singleInstance?: boolean
     /** Custom URL schemes handled by the app (deep links), e.g. ["myapp"]. Read with useDeepLink(). */
