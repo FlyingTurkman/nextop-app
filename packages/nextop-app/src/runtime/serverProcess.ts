@@ -5,19 +5,37 @@
  * window management, menus or IPC, and a crash only takes down this process (the runtime restarts
  * it). The main process sends one `start` message; this process answers `ready` (with the port)
  * or `error`. RPC messages from `nextop-app/server` share the same port.
+ *
+ * Production builds made with `output: 'standalone'` are served from `.next/standalone` (its own
+ * traced node_modules, no full `next` install needed), which also works from inside app.asar.
  */
 import http from "http"
+import fs from "fs"
 import path from "path"
+import { AsyncLocalStorage } from "async_hooks"
 import { createRequire } from "module"
 import { pathToFileURL } from "url"
-import { createRequestGuard } from "./requestGuard.js"
+import { createRequestGuard, resolveRequestRole } from "./requestGuard.js"
 
-type StartMessage = { type: "start", dir: string, dev: boolean, token: string, preferredPort: number }
+type StartMessage = {
+    type: "start"
+    dir: string
+    dev: boolean
+    token: string
+    roleKey?: string
+    preferredPort: number
+}
 
 type ParentPort = {
     postMessage: (message: unknown) => void
     on: (event: "message", listener: (message: { data: any }) => void) => void
 }
+
+/** Per-request context read by `nextop-app/server` (getRequestRole, role-aware RPC). */
+export type RequestContext = { role: string | null }
+const REQUEST_CONTEXT_KEY = Symbol.for("nextop.server.requestContext")
+const requestContext = new AsyncLocalStorage<RequestContext>()
+;(globalThis as unknown as Record<symbol, unknown>)[REQUEST_CONTEXT_KEY] = requestContext
 
 const parentPort = (process as unknown as { parentPort?: ParentPort }).parentPort
 if (!parentPort) {
@@ -25,12 +43,32 @@ if (!parentPort) {
 }
 const port: ParentPort = parentPort
 
-/** Loads `next` from the app's own node_modules (never a copy next to the framework). */
-async function loadNext(dir: string): Promise<(options: { dir: string, dev: boolean }) => any> {
-    const requireFromApp = createRequire(path.join(dir, "package.json"))
-    const mod = await import(pathToFileURL(requireFromApp.resolve("next")).href)
+type NextFactory = (options: Record<string, unknown>) => any
+
+/** Loads `next` relative to `baseDir` (the app, or the standalone folder with its traced node_modules). */
+async function loadNext(baseDir: string): Promise<NextFactory> {
+    const requireFromBase = createRequire(path.join(baseDir, "package.json"))
+    const mod = await import(pathToFileURL(requireFromBase.resolve("next")).href)
     const candidate = mod.default ?? mod
     return typeof candidate === "function" ? candidate : candidate.default
+}
+
+/**
+ * The `next()` options for this launch. Production prefers `.next/standalone` when the app was
+ * built with `output: 'standalone'`; its server config comes from required-server-files.json,
+ * exactly like the generated standalone server.js does.
+ */
+function resolveServer(dir: string, dev: boolean): { baseDir: string, options: Record<string, unknown> } {
+    if (!dev) {
+        const standaloneDir = path.join(dir, ".next", "standalone")
+        const serverFiles = path.join(standaloneDir, ".next", "required-server-files.json")
+        if (fs.existsSync(serverFiles)) {
+            const { config } = JSON.parse(fs.readFileSync(serverFiles, "utf8"))
+            process.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(config)
+            return { baseDir: standaloneDir, options: { dir: standaloneDir, dev: false, conf: config, customServer: true } }
+        }
+    }
+    return { baseDir: dir, options: { dir, dev } }
 }
 
 function listen(server: http.Server, preferredPort: number): Promise<number> {
@@ -53,9 +91,10 @@ function listen(server: http.Server, preferredPort: number): Promise<number> {
     })
 }
 
-async function start({ dir, dev, token, preferredPort }: StartMessage) {
-    const next = await loadNext(dir)
-    const app = next({ dir, dev })
+async function start({ dir, dev, token, roleKey, preferredPort }: StartMessage) {
+    const { baseDir, options } = resolveServer(dir, dev)
+    const next = await loadNext(baseDir)
+    const app = next(options)
     const handler = app.getRequestHandler()
     await app.prepare()
 
@@ -69,7 +108,10 @@ async function start({ dir, dev, token, preferredPort }: StartMessage) {
             res.end(`Forbidden: ${verdict.reason}`)
             return
         }
-        handler(req, res)
+        // Server Actions / Route Handlers run inside this context, so desktop calls they make are
+        // checked against the capabilities of the window that sent the request.
+        const role = resolveRequestRole(req.headers, roleKey)
+        requestContext.run({ role }, () => handler(req, res))
     })
     // Registered before Next attaches its own upgrade handler, so it runs first.
     server.on("upgrade", (req, socket) => {
@@ -77,7 +119,7 @@ async function start({ dir, dev, token, preferredPort }: StartMessage) {
     })
 
     boundPort = await listen(server, preferredPort)
-    port.postMessage({ type: "ready", port: boundPort })
+    port.postMessage({ type: "ready", port: boundPort, standalone: baseDir !== dir })
 }
 
 port.on("message", ({ data }) => {

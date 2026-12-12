@@ -1,0 +1,17 @@
+{
+  "name": "nextop-docs-examples",
+  "private": true,
+  "type": "module",
+  "description": "Code samples from DOCS.md. CI type-checks them against the current nextop-app build.",
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.3.3",
+    "electron": "^39.8.10",
+    "next": "^16.5.1",
+    "nextop-app": "file:../../packages/nextop-app",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.9.3",
+    "zod": "^3.25.0"
+  }
+}

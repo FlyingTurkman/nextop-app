@@ -4,32 +4,221 @@
 
 This document is the single source of truth for the NextOP API. It is written to be
 self-contained — everything needed to build a documentation website (concepts, install flow,
-CLI, every hook/component, the security model, and the IPC surface) lives here.
+CLI, configuration, commands, every hook/component, the security model, and the IPC surface)
+lives here.
 
 - **Repository:** https://github.com/FlyingTurkman/nextop-app
-- **Packages:** `create-nextop-app` (scaffolder), `nextop-app` (runtime library + `nextop` CLI)
-- **Status:** `2.0.x` current (chapter 0) · `1.2.x` security fixes only.
-- **Platform focus:** Windows (PowerShell). macOS/Linux work but are less validated.
+- **Packages:** `create-nextop-app` (scaffolder), `nextop-app` (framework runtime, React hooks, `nextop` CLI)
+- **Status:** `2.1.x` current · `1.2.x` security fixes only. The 1.x setup is described in
+  [§19 Legacy / 1.x](#19-legacy--1x-manual-setup-with-registernextop); upgrading: [MIGRATION.md](MIGRATION.md).
+- **Platforms:** Windows, macOS, Linux. CI runs the end-to-end suite on all three, in dev mode and
+  against the packaged app.
+- **Code samples** marked *(docs/examples/…)* are real files that CI type-checks against the current
+  library, so they can't drift from the API.
 
 ---
 
-## 0. NextOP 2.0
+## 1. What is NextOP?
 
-2.0 adds a framework-owned Electron layer on top of everything below. Chapters 1–13 still apply.
-The 1.x setup (`registerNextOP`, §6) remains supported for custom main processes. Upgrade guide:
-[MIGRATION.md](MIGRATION.md).
+**NextOP** bundles **Next.js + Electron** to build desktop applications for the React ecosystem.
+The goal is to combine the Next.js developer experience (App Router, SSR, Server Components, Server
+Actions, Route Handlers, `next/image`) with Electron's native capabilities (filesystem, dialogs,
+notifications, clipboard, secure storage, menus, tray, multi-window, auto-update).
 
-### 0.1 Project layout
+### The key idea: a live Next.js server, not a static export
+
+NextOP does **not** statically export Next.js. It runs a **live Next.js server** in an Electron
+**utility process** next to the main process, and the app's windows load it from
+`http://127.0.0.1:<port>`.
+
+**Consequence:** every Next.js feature works — App Router, SSR, Server Components, Route Handlers,
+Server Actions, proxy (middleware), `next/image`. This is the differentiator versus
+static-export-based desktop wrappers.
+
+**Cost:** Chromium + Node + a live Next server is the heaviest runtime profile among comparable
+frameworks. Packaged apps ship only Next's traced server (`output: 'standalone'`) inside `app.asar`,
+which keeps it to roughly half of what shipping the full `node_modules` would take.
+
+### The app describes itself; the framework owns the Electron layer
+
+An app has no Electron boilerplate. `electron/main.ts` is one line (`createApp(config)`), and
+everything else — window, preload, server process, security, commands, plugins — is configured in
+`nextop.config.ts`.
+
+---
+
+## 2. Architecture
+
+```
+┌──────────────────────────── Electron main process ─────────────────────────────┐
+│ createApp(config)                                                               │
+│  ├─ windows (main + internal), splash, single instance, deep links, updater     │
+│  ├─ registerNextOP: IPC handlers, capability checks, navigation guards,         │
+│  │                  web permissions, token + signed role header on requests     │
+│  └─ commands (defineCommand) — run here, for the renderer and for the server    │
+└──────▲──────────────────────────────▲──────────────────────────────▲───────────┘
+       │ ① IPC                         │ ② HTTP                         │ ③ RPC port
+       │ (preload: window.desktop)     │ x-nextop-token                 │ (parentPort messages)
+       │ sender origin + capability    │ x-nextop-role (HMAC-signed)    │ carries the request's role
+┌──────┴───────────────────┐     ┌────┴───────────────────────────────┴──────────────────┐
+│ Renderer (your pages)     │ ──▶ │ Next.js server — Electron utility process             │
+│ hooks, <Link>, commands   │     │ 127.0.0.1 only · Host + token check · CSP via proxy.ts │
+│ client, sandboxed, no Node│     │ Server Actions / Route Handlers → nextop-app/server    │
+└───────────────────────────┘     └───────────────────────────────────────────────────────┘
+```
+
+The three channels between the parts:
+
+1. **IPC (renderer → main).** The built-in preload exposes `window.desktop` / `window.nextop`.
+   Every message is checked in the main process: the sending frame must be on the app origin
+   (scheme + host + port), and the window's role must have the channel's capability (§9).
+2. **HTTP (renderer → server).** The app's session adds two headers to every request to the app
+   origin: the per-launch token (`x-nextop-token`) and the sending window's role
+   (`x-nextop-role`, HMAC-signed with a per-launch key). The server answers 403 without the token
+   or with a foreign `Host`, and replaces the role header with the verified role.
+3. **RPC (server → main).** `nextop-app/server` reaches Electron APIs and commands over the utility
+   process's message port. Each call carries the role of the request it runs in, so Server Actions
+   act with the capabilities of the window that called them (§8).
+
+### Dev and production
+
+| | Dev (`nextop dev`) | Production (packaged / `nextop start`) |
+|---|---|---|
+| Next server | `next({ dir: cwd, dev: true })`, HMR | `.next/standalone` (traced server + its own `node_modules`) |
+| App files | project folder | `app.asar` (integrity-checked by the asar fuses) |
+| CSP | nonce + `'unsafe-eval'` and HMR websockets | nonce + `'strict-dynamic'` only |
+
+The server binds to **`127.0.0.1` only** (never the LAN). Port preference is `3000`, falling back to
+an OS-assigned free port on `EADDRINUSE`. If the server process exits it is restarted on the same
+port and every window reloads (at most 3 times a minute).
+
+### Renderer baseline
+
+`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webviewTag: false` on every
+window. Hooks **degrade gracefully to `null` / no-op when `window.desktop` is absent** (rendered on
+the web / during SSR). Keep this pattern when extending.
+
+---
+
+## 3. Project layout
 
 ```
 nextop.config.ts        ← the app's description (window, security, commands, plugins, …)
+proxy.ts                ← Content Security Policy (nextop-app/proxy)
+next.config.mjs         ← output: 'standalone', images.unoptimized
 electron/main.ts        ← createApp(config) — nothing else
 electron/commands.ts    ← your typed native commands (optional)
 electron/assets/        ← icons
-app/                    ← Next.js App Router
+app/                    ← Next.js App Router (the root layout renders dynamically, see §14.1)
+.github/workflows/      ← release.yml: installers for Windows, macOS and Linux on a v* tag
 ```
 
-### 0.2 `nextop.config.ts` reference (`nextop-app/config`)
+```ts
+// electron/main.ts
+import { createApp } from 'nextop-app/runtime'
+import config from '../nextop.config'
+
+createApp(config)
+```
+
+**Stack of a freshly scaffolded app:** Next.js 16.5, React 19.3, Tailwind CSS v4, Electron 39,
+TypeScript 5, electron-builder 26, zod 3.25.
+
+### This repository
+
+Each package has its own `package.json` / lockfile.
+
+| Path | Package | Role |
+|------|---------|------|
+| `packages/create-nextop-app` | `create-nextop-app` | CLI that scaffolds a project via `npx create-nextop-app` |
+| `packages/nextop-app` | `nextop-app` | Framework runtime, preload, server bridge, commands, hooks, `nextop` CLI |
+| `test/` | — | Live example copy of the template (uses a linked `nextop-app`) |
+| `e2e/` | — | `run.mjs` (scaffold + launch, `--packaged`) and `checks.mjs` (DevTools-protocol checks) |
+| `docs/examples/` | — | The code samples of this document, type-checked in CI |
+
+---
+
+## 4. Getting started
+
+### Scaffold a project
+
+```bash
+npx create-nextop-app@latest my-app
+# or with a name prompt:
+npx create-nextop-app@latest
+```
+
+The CLI copies the default template into `./my-app`, sets the `package.json` name, and runs
+`npm install`.
+
+| Flag | Description |
+|------|-------------|
+| `[project-directory]` | Target directory (prompted if omitted). |
+| `--link` | Runs `npm link nextop-app` after install to use a locally linked build of the library. Best-effort — continues with the registry version if no global link exists. For NextOP development. |
+
+### Run it
+
+```bash
+cd my-app
+npm run dev      # Next HMR; Electron recompiles/restarts when electron/ or nextop.config.ts change
+npm run start    # production mode locally, without packaging
+npm run build    # installers in release/ (npm run build -- --win --mac --linux)
+npm run doctor   # environment / project checks
+```
+
+---
+
+## 5. CLI (`nextop`)
+
+Provided by the `nextop-app` package (`bin/cli.js`), exposed as the `nextop` binary.
+
+| Command | |
+|---|---|
+| `nextop dev [--no-watch]` | Compiles the Electron layer (`tsc -p electron/tsconfig.json`, assets copied), starts Electron. Next runs in dev mode (HMR). Changes to `electron/` or `nextop.config.*` recompile and restart Electron. Stops only the Electron instance a previous `nextop dev` of **this project** left running (PID in `node_modules/.cache/nextop/dev.pid`). |
+| `nextop start` | `next build`, assembles `.next/standalone`, runs the app in production mode without packaging. |
+| `nextop build [args]` | Electron compile → `next build` → assembles `.next/standalone` (adds `.next/static` and `public`) → `electron-builder` with your args (`--win --mac --linux`, `--dir`, `--publish always`). Prints the size of every artifact, the change since the last build, and the standalone server's size versus a full `node_modules`. |
+| `nextop doctor` | Node, packages, Electron binary, config, `main` entry, `output: 'standalone'`, `build.asar`, `proxy.ts`, Windows Developer Mode. |
+| `nextop add <pkg>` | Installs a plugin and prints the registration snippet. |
+
+On Windows, electron-builder's code-sign tooling extraction needs symlink privilege → enable
+**Developer Mode** or run the terminal as **Administrator**.
+
+---
+
+## 6. `nextop.config.ts` reference (`nextop-app/config`)
+
+```ts
+// docs/examples/nextop.config.ts
+import { defineConfig } from 'nextop-app/config'
+import { commands } from './commands.js'
+import { notesPlugin } from './plugin.js'
+
+export default defineConfig({
+    appName: 'Notes',
+    icon: 'electron/assets/icon.ico',
+    window: { width: 1200, height: 800, rememberState: true },
+    splash: true,
+    protocols: ['notes'],
+    security: {
+        fs: { mode: 'allowed', allowedRoots: ['userData', 'documents'] },
+        shell: { mode: 'none' },
+        capabilities: {
+            main: '*',
+            internal: ['window', 'clipboard', 'notification', 'dialog', 'external'],
+        },
+        permissions: ['clipboard-sanitized-write', 'fullscreen'],
+        serverCallerRole: 'inherit',
+        csp: { connectSrc: ['https://api.example.com'] },
+    },
+    commands,
+    plugins: [notesPlugin],
+    autoUpdate: { checkOnStartup: true },
+    next: { preferredPort: 3000, restartOnCrash: true },
+    onReady: (ctx) => {
+        if (ctx.dev) console.log('ready on', ctx.appOrigin)
+    },
+})
+```
 
 | Key | Type | Default | |
 |---|---|---|---|
@@ -39,371 +228,242 @@ app/                    ← Next.js App Router
 | `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. |
 | `singleInstance` | `boolean` | `true` | A second launch focuses the running app (and forwards deep links). |
 | `protocols` | `string[]` | `[]` | Deep-link schemes → `useDeepLink`. |
-| `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. |
-| `security.shell` | `{ mode, allowedCommands, requireConsent }` | `none` | As in §10. |
-| `security.capabilities` | `{ main?, internal? }` | `main: '*'`, `internal: [window, clipboard, notification, dialog, external]` | API groups per window role (§0.5). |
+| `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. §14.4 |
+| `security.shell` | `{ mode, allowedCommands, requireConsent }` | `none` | §14.5 |
+| `security.capabilities` | `{ main?, internal? }` | `main: '*'`, `internal: [window, clipboard, notification, dialog, external]` | API groups per window role. §9 |
+| `security.serverCallerRole` | `'inherit' \| 'trusted'` | `'inherit'` | Server Actions act with the calling window's capabilities. §8.2 |
+| `security.csp` | `CspConfig \| false` | `{}` | Extra sources per directive (`scriptSrc`, `styleSrc`, `imgSrc`, `fontSrc`, `connectSrc`, `mediaSrc`, `frameSrc`, `workerSrc`); `false` turns the CSP off. §14.1 |
 | `security.permissions` | `string[]` | `['clipboard-sanitized-write', 'fullscreen']` | Chromium permissions granted to the app origin; everything else denied. |
-| `security.externalProtocols` | `string[]` | `['https:', 'http:', 'mailto:']` | |
-| `commands` | `CommandRegistry` | `{}` | §0.3. |
-| `plugins` | `NextOPPlugin[]` | `[]` | §0.7. |
+| `security.externalProtocols` | `string[]` | `['https:', 'http:', 'mailto:']` | Schemes `openExternal` may open. |
+| `commands` | `CommandRegistry` | `{}` | §7 |
+| `plugins` | `NextOPPlugin[]` | `[]` | §10.2 |
 | `autoUpdate` | `boolean \| { checkOnStartup, autoDownload, channel }` | off | Needs `electron-updater` + a `publish` target. Packaged builds only. |
 | `next` | `{ preferredPort, restartOnCrash }` | `3000`, `true` | |
-| `onReady` | `(ctx) => void` | — | `ctx: { config, appOrigin, mainWindow, dev, openWindow(path, opts), extendIpc(fn) }`. |
+| `onReady` | `(ctx) => void` | — | `ctx: { config, appOrigin, mainWindow, dev, openWindow(path, opts), extendIpc(fn) }` |
 
-### 0.3 Commands (`nextop-app/commands`)
+---
+
+## 7. Commands (`nextop-app/commands`)
+
+Commands are the typed way to run native code: defined once in the main process, called from the
+renderer and from the server, with input validated by any [Standard Schema](https://standardschema.dev)
+library (zod ≥ 3.24, valibot, arktype, …). Types flow to the clients without code generation.
 
 ```ts
-defineCommand({
-  input?: StandardSchema,              // zod ≥3.24, valibot, arktype, … — validated in main
-  capability?: 'notes:write',          // extra capability required (in addition to 'commands')
-  callers?: ['main', 'internal', 'server'],
-  run: (input, ctx: CommandContext<Event>) => Result,   // ctx: { caller, window, emit(event) }
-})
+// docs/examples/commands.ts
+import os from 'node:os'
+import { z } from 'zod'
+import { defineCommand, type CommandContext } from 'nextop-app/commands'
+
+export const commands = {
+    greet: defineCommand({
+        input: z.object({ name: z.string().min(1) }),
+        run: ({ name }) => `Hello, ${name}!`,
+    }),
+
+    systemInfo: defineCommand({
+        run: () => ({ platform: process.platform, cpus: os.cpus().length }),
+    }),
+
+    // Progress events: annotate the context with the event type.
+    countdown: defineCommand({
+        input: z.object({ from: z.number().int().min(1).max(10) }),
+        run: async ({ from }, ctx: CommandContext<number>) => {
+            for (let n = from; n > 0; n--) ctx.emit(n)
+            return 'liftoff'
+        },
+    }),
+
+    // Gated by a custom capability, granted per window role in nextop.config.ts.
+    deleteNote: defineCommand({
+        input: z.object({ id: z.number() }),
+        capability: 'notes:write',
+        callers: ['main', 'server'],
+        run: ({ id }) => ({ deleted: id }),
+    }),
+}
 ```
 
-Errors: unknown command, wrong caller, missing capability and invalid input all reject with a
-`CommandError` message. The client gets it as a rejected promise.
+| Option | |
+|---|---|
+| `input` | Standard Schema; validated in the main process before `run`. |
+| `capability` | Extra capability required (in addition to `commands`), e.g. `'notes:write'`. |
+| `callers` | `('main' \| 'internal' \| 'server')[]` — default: everyone with the `commands` capability. |
+| `run(input, ctx)` | `ctx: { caller, window, emit(event) }`. |
 
-**Renderer:** `createCommandClient<typeof commands>()` from `nextop-app/commands/client`.
-`api.name(input)` returns a `Promise<Result>`; `api.name.stream(input, onEvent)` also delivers every
+Unknown command names (including prototype names like `constructor`), a wrong caller, a missing
+capability and invalid input all reject with a `CommandError` (`code: 'not-found' | 'forbidden' |
+'invalid-input'`).
+
+**Renderer** — `createCommandClient<typeof commands>()` from `nextop-app/commands/client`.
+`api.name(input)` returns `Promise<Result>`; `api.name.stream(input, onEvent)` also delivers every
 `ctx.emit`. `hasDesktopCommands()` is false on the web.
 
-**Server:** `createServerCommandClient<typeof commands>()` from `nextop-app/server` (caller
-`'server'`, no streaming).
+```tsx
+// docs/examples/app/client-component.tsx
+'use client'
+import { useState } from 'react'
+import { createCommandClient, hasDesktopCommands } from 'nextop-app/commands/client'
+import type { commands } from '../commands.js'
 
-### 0.4 Server-side native access (`nextop-app/server`)
+const api = createCommandClient<typeof commands>()
 
-The Next server runs in an Electron **utility process**. Node APIs work directly. Electron APIs go
-through the main process:
+export function Countdown() {
+    const [log, setLog] = useState<string[]>([])
+    if (!hasDesktopCommands()) return null
+    const start = async () => {
+        const greeting: string = await api.greet({ name: 'Ada' })
+        const result = await api.countdown.stream({ from: 3 }, (n: number) => setLog((l) => [...l, String(n)]))
+        setLog((l) => [...l, greeting, result])
+    }
+    return <button onClick={start}>{log.join(' ') || 'Start'}</button>
+}
+```
+
+**Server** — `createServerCommandClient<typeof commands>()` from `nextop-app/server` (caller
+`'server'`, no streaming yet), see §8.
+
+---
+
+## 8. Server-side native access (`nextop-app/server`)
+
+The Next server runs in an Electron utility process. Node APIs (`fs`, `child_process`,
+`node:sqlite`, …) work there directly. Electron APIs and commands go to the main process over the
+RPC port.
 
 | API | |
 |---|---|
-| `isNextOPServer()` | true inside the NextOP server process (false in plain `next dev`/web). |
+| `isNextOPServer()` | `true` inside the NextOP server process (false in plain `next dev` / on the web). |
+| `getRequestRole()` | Role of the window whose request is being handled: `'main'`, `'internal'`, `'unknown'` (not tied to a window), or `null` outside a request. |
 | `desktop.app.getVersion()`, `desktop.app.getPath(name)` | |
-| `desktop.clipboard.readText()` / `.writeText(text)` | |
-| `desktop.notification.show({ title, body })` | |
-| `desktop.dialog.showOpenDialog / showSaveDialog / showMessageBox` | Parented to the main window. |
-| `desktop.shell.openExternal(url)` | Subject to `externalProtocols`. |
-| `desktop.window.focusMain()` | |
-| `openDatabase(fileName = 'app.db')` | `node:sqlite` `DatabaseSync` in `userData` (no native module). Node prints an "experimental" warning once. |
+| `desktop.clipboard.readText()` / `.writeText(text)` | capability `clipboard` |
+| `desktop.notification.show({ title, body })` | capability `notification` |
+| `desktop.dialog.showOpenDialog / showSaveDialog / showMessageBox` | capability `dialog`; parented to the main window |
+| `desktop.shell.openExternal(url)` | capability `external`; subject to `externalProtocols` |
+| `desktop.window.focusMain()` | capability `window` |
+| `createServerCommandClient<typeof commands>()` | capability `commands` (+ the command's own) |
+| `openDatabase(fileName = 'app.db')` | `node:sqlite` `DatabaseSync` in `userData` (no native module). `node:sqlite` is still experimental in Node; Node prints a warning once. |
 | `parseInput(schema, value)` | Standard Schema validation for Server Action input. |
 
-Server Actions are HTTP endpoints. They are protected by the per-launch token (§0.6), but they
-don't know which window called them, so window capabilities don't apply to them. Put
-window-sensitive logic in commands.
+### 8.1 Example
 
-### 0.5 Capabilities
+```ts
+// docs/examples/app/actions.ts
+'use server'
+import { z } from 'zod'
+import { createServerCommandClient, desktop, getRequestRole, isNextOPServer, openDatabase, parseInput } from 'nextop-app/server'
+import type { commands } from '../commands.js'
 
-Every IPC channel belongs to a group: `fs`, `shell`, `clipboard`, `notification`, `dialog`,
-`window`, `menu`, `tray`, `shortcut`, `store`, `secure-store`, `external`, `internal-window`,
-`commands`, `updater`, `deep-link`. Window roles: `main` (the main window) and `internal` (windows
-opened by `<Link target="_blank">` / `ctx.openWindow`). A message from a role without the group is
-rejected in the main process. Custom capabilities (`'notes:write'`) gate commands that declare them.
+const api = createServerCommandClient<typeof commands>()
 
-### 0.6 Runtime behaviour
+export async function saveNote(formData: FormData) {
+    const { body } = await parseInput(z.object({ body: z.string().min(1) }), { body: formData.get('body') })
+    if (!isNextOPServer()) return { ok: false as const, error: 'desktop only' }
+
+    const db = openDatabase('notes.db')
+    db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)')
+    db.prepare('INSERT INTO notes (body) VALUES (?)').run(body)
+
+    try {
+        // Rejected when the calling window (getRequestRole()) lacks "commands" / "notes:write".
+        const greeting = await api.greet({ name: 'notes' })
+        const version = await desktop.app.getVersion()
+        return { ok: true as const, greeting, version, role: getRequestRole() }
+    } catch (error) {
+        return { ok: false as const, error: error instanceof Error ? error.message : String(error) }
+    }
+}
+```
+
+Return errors as values from Server Actions: production builds of Next replace thrown error
+messages with a generic one.
+
+### 8.2 Server Actions run with the calling window's capabilities
+
+Server Actions are HTTP endpoints, callable from any window of the app. With
+`security.serverCallerRole: 'inherit'` (the default) a desktop call made during a request is
+checked against the capabilities of the window that sent it:
+
+- The main process adds `x-nextop-role: <role>.<hmac>` to every request to the app origin, from the
+  window's role and a per-launch key. A page can't set or change it (the header is always replaced).
+- The server verifies the signature, replaces the header with the plain verified role (or
+  `'unknown'`), and runs the request inside an `AsyncLocalStorage` context.
+- `nextop-app/server` sends that role with every RPC call; the main process applies the role's
+  capabilities. `'unknown'` (service workers, unsigned requests) gets no capabilities.
+- Code running outside any request (startup code, instrumentation) is trusted.
+
+So an internal window that can't call a command over IPC can't reach it through a Server Action
+either. `serverCallerRole: 'trusted'` restores the 2.0 behaviour (every server call trusted).
+
+---
+
+## 9. Capabilities and window roles
+
+Every IPC channel belongs to one capability group: `fs`, `shell`, `clipboard`, `notification`,
+`dialog`, `window`, `menu`, `tray`, `shortcut`, `store`, `secure-store`, `external`,
+`internal-window`, `commands`, `updater`, `deep-link`.
+
+Window roles: **`main`** (the main window) and **`internal`** (windows opened by
+`<Link target="_blank">` / `ctx.openWindow`). A message from a role without the channel's group is
+rejected in the main process, and so is a server call made on that window's behalf (§8.2). Custom
+capabilities (`'notes:write'`) gate commands that declare them.
+
+| Role | Default |
+|---|---|
+| `main` | `'*'` (everything) |
+| `internal` | `window`, `clipboard`, `notification`, `dialog`, `external` |
+
+---
+
+## 10. Runtime
+
+### 10.1 Behaviour
 
 - **Boot:** single-instance lock → deep-link registration → splash → hidden main window (state
   restored if visible on a current display) → Next server in a utility process → `registerNextOP`
   → load → show.
-- **Server process:** binds `127.0.0.1`. It requires the `x-nextop-token` header (added by the app's
-  session) and a loopback `Host`, otherwise 403. WebSocket upgrades (dev HMR) get the Host check. If
-  it exits, it is restarted on the same port when possible and every window reloads. After 3
-  crashes in a minute the app shows an error and quits.
-- **Logs:** main-process lines are prefixed `[nextop]`, server lines `[next]`.
+- **Server process:** see §2. Logs: main-process lines are prefixed `[nextop]`, server lines `[next]`.
+- **Deep links:** `protocols` are registered; launch URLs and URLs from a second instance /
+  `open-url` reach `useDeepLink` exactly once.
+- **Window state:** size, position and maximized state are saved on close and restored when still
+  visible on a connected display.
+- **Auto-update:** `electron-updater` (installed in the app), packaged builds only; `useUpdater()`
+  exposes the state.
 
-### 0.7 Plugins
+### 10.2 Plugins
 
 ```ts
-definePlugin({
-  name: 'my-plugin',
-  commands: { 'my-plugin:do': defineCommand({ capability: 'my-plugin:do', run: () => … }) },
-  requires: { main: ['my-plugin:do'] },   // warned at startup if the app didn't grant it
-  setup: async (ctx) => { … },            // after the main window loaded
+// docs/examples/plugin.ts
+import { definePlugin } from 'nextop-app/config'
+import { defineCommand } from 'nextop-app/commands'
+
+export const notesPlugin = definePlugin({
+    name: 'notes-sync',
+    commands: {
+        'notes-sync:run': defineCommand({ capability: 'notes-sync:run', run: () => ({ synced: 0 }) }),
+    },
+    // Warned at startup if the app didn't grant it in security.capabilities.
+    requires: { main: ['notes-sync:run'] },
+    setup: async (ctx) => {
+        ctx.extendIpc((api) => {
+            api.handle('app:notes-sync:status', () => 'idle')
+        })
+    },
 })
 ```
 
-Plugin command names share one namespace with the app's commands (duplicates throw at startup).
-React hooks for a plugin ship in the plugin's own package (typically wrapping
-`createCommandClient<typeof plugin.commands>()`).
+Plugins can't grant themselves capabilities. Plugin command names share one namespace with the
+app's commands (duplicates throw at startup). React hooks for a plugin ship in the plugin's own
+package (typically wrapping `createCommandClient<typeof plugin.commands>()`).
 
-### 0.8 New hooks & components
-
-- `useDeepLink(cb)`: every deep-link URL once, including the launch URL.
-- `useUpdater()`: `{ status, version, percent, error, check(), install() }`.
-- `<TitleBar title hideControls height>` (`nextop-app/title-bar`): drag region + window buttons.
-
-### 0.9 CLI additions
-
-| Command | |
-|---|---|
-| `nextop dev [--no-watch]` | Next HMR, and Electron recompiles/restarts when `electron/` or `nextop.config.ts` change. |
-| `nextop start` | `next build` + run in production mode without packaging. |
-| `nextop build [args]` | Arguments go to electron-builder (`--win --mac --linux`, `--dir`, `--publish always`). Prints a size report. |
-| `nextop doctor` | Node, packages, Electron binary, config, `main` entry, Windows Developer Mode. |
-| `nextop add <pkg>` | Installs a plugin and prints the registration snippet. |
-
-### 0.10 Testing (`nextop-app/testing`)
+### 10.3 Testing (`nextop-app/testing`)
 
 `installMockDesktop({ invoke, commands, isMaximized })` installs a fake `window.desktop` /
-`window.nextop` and returns `{ calls, emit(channel, ...args), uninstall(), api }`.
-
-### 0.11 Distribution
-
-The template's `package.json → build` includes `electronFuses` (electron-builder ≥ 26), Win/Mac/Linux
-targets, and a GitHub `publish` target. `.github/workflows/release.yml` builds all three platforms
-on a `v*` tag and signs and notarizes when the `CSC_*` / `APPLE_*` secrets are set. Packaged apps are
-unpacked (`asar: false`). Expect several hundred MB, because Chromium and the Next.js runtime ship
-with the app.
+`window.nextop` for component tests and returns `{ calls, emit(channel, ...args), uninstall(), api }`.
 
 ---
 
-## 1. What is NextOP?
-
-**NextOP** bundles **Next.js + Electron** to build desktop applications for the React ecosystem.
-The goal is to combine the Next.js developer experience (App Router, SSR, Server Components, API
-routes, `next/image`) with Electron's native capabilities (filesystem, shell, notifications,
-clipboard, secure storage, native menus, multi-window).
-
-### The key idea: a live Next.js server, not a static export
-
-NextOP does **not** statically export Next.js. Instead it runs a **live Next.js HTTP server inside
-the Electron main process**:
-
-```
-Electron app.whenReady()
-  → startNextServer(): next({ dir, dev }) + http.createServer → 127.0.0.1:<port>
-  → BrowserWindow.loadURL("http://127.0.0.1:<port>")
-```
-
-**Consequence:** every Next.js feature works — App Router, SSR, Server Components, Route Handlers,
-Server Actions, middleware, `next/image`. This is the differentiator versus static-export-based
-desktop wrappers.
-
-**Cost:** Chromium + Node + a live Next server is the heaviest runtime profile among comparable
-frameworks. This weight is inherent to the design, not a bug.
-
-### Same runtime model for dev and production
-
-`main.ts` runs the Next server in-process for both modes:
-- **dev** → `next({ dir: process.cwd(), dev: true })`
-- **production** → `next({ dir: app.getAppPath(), dev: false })` against the prebuilt `.next` output.
-
-The server binds to **`127.0.0.1` only** (never the LAN), and `loadURL` uses `127.0.0.1` to match
-(avoiding IPv4/IPv6 mismatch). Port preference is `3000`, falling back to an OS-assigned free port
-on `EADDRINUSE` (race-free — the server binds the port itself and reports the actual one).
-
----
-
-## 2. Architecture
-
-```
-┌─────────────────────────── Electron Main Process ───────────────────────────┐
-│                                                                              │
-│  app.whenReady()                                                             │
-│    ├─ new BrowserWindow({ contextIsolation, sandbox, nodeIntegration:false })│
-│    ├─ registerNextOP(mainWindow, options)   ← from "nextop-app/main"         │
-│    │     ├─ ipcMain handlers: fs, shell, clipboard, notification, menu,      │
-│    │     │   window controls, secure-store, store, dialog, tray,             │
-│    │     │   global-shortcut, internal windows                               │
-│    │     └─ navigation guards (will-navigate / setWindowOpenHandler)         │
-│    └─ startNextServer(dir, dev) → live Next.js on 127.0.0.1:<port>           │
-│                                                                              │
-└───────────────▲──────────────────────────────────────────────▲─────────────┘
-                │ contextBridge (preload.ts)                     │ http
-                │ window.desktop / window.nextop                 │
-┌───────────────┴────────────────────────────────────────────────┴────────────┐
-│                       Renderer (your Next.js app)                            │
-│   React hooks: useFs, useWindow, useMenu, useShell, useNotification,         │
-│                useClipboard, useSecureStore, useSocket, useDialog,           │
-│                useTray, useGlobalShortcut, useStore                          │
-│   Components:  <Link> (nextop-app/link), <VirtualList> (nextop-app/...)      │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
-
-### Renderer ↔ main bridge
-
-- `preload.ts` exposes two globals via `contextBridge`:
-  - `window.desktop` — namespaced helpers (`window`, `fs`, `menu`) + a guarded generic
-    `ipcRenderer` (`send` / `on` / `invoke`).
-  - `window.nextop` — `{ openExternal(url) }`.
-- `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true` — the correct Electron
-  security baseline.
-- Hooks **degrade gracefully to `null` / no-op when `window.desktop` is absent** (e.g. rendered on
-  the web / during SSR). Keep this pattern when extending.
-
----
-
-## 3. Monorepo / package layout
-
-npm workspaces monorepo. Two published packages plus a live test app.
-
-| Path | Package | Role |
-|------|---------|------|
-| `packages/create-nextop-app` | `create-nextop-app` | CLI that scaffolds a project via `npx create-nextop-app` |
-| `packages/nextop-app` | `nextop-app` | Runtime library (hooks + main-process IPC) and the `nextop` CLI |
-| `test/` | — | Live example copy of the scaffolded template (uses a linked `nextop-app`) |
-
-`packages/create-nextop-app/templates/default/` is the template the CLI copies. The scaffolded app
-contains an `app/` (Next.js App Router), an `electron/` entry layer (`main.ts`, `preload.ts`,
-`startNext.ts`, `types.d.ts`), `next.config.mjs` at the project root, Tailwind v4, and TypeScript.
-
-**Stack of a freshly scaffolded app:** Next.js 16, React 19, Tailwind CSS v4, Electron 39,
-TypeScript 5, electron-builder 25.
-
----
-
-## 4. Getting started
-
-### Scaffold a project
-
-```bash
-npx create-nextop-app my-app
-# or with an explicit name prompt:
-npx create-nextop-app
-```
-
-The CLI:
-1. Copies the default template into `./my-app`.
-2. Rewrites `package.json` `name` to the project directory name.
-3. Runs `npm install`.
-
-**Flags**
-
-| Flag | Description |
-|------|-------------|
-| `[project-directory]` | Target directory (prompted if omitted). |
-| `--link` | Runs `npm link nextop-app` **before** install to use a locally linked build of the library. Best-effort — silently continues with the registry version if no global link exists. Intended for NextOP development. |
-
-### Run it
-
-```bash
-cd my-app
-npm run dev      # nextop dev  → compiles Electron + launches the in-process Next dev server
-npm run build    # nextop build → next build + Electron compile + electron-builder package
-```
-
----
-
-## 5. CLI (`nextop`)
-
-Provided by the `nextop-app` package (`bin/cli.js`), exposed as the `nextop` binary.
-
-### `nextop dev`
-1. Stops only the Electron instance a previous `nextop dev` of **this project** left running (its PID
-   is kept in `node_modules/.cache/nextop/dev.pid`). Other Electron apps are never touched.
-2. Compiles the Electron layer: `tsc -p tsconfig.json`.
-3. Copies `electron/assets/**` → `dist/electron/assets`.
-4. Launches `electron .` with `NODE_ENV=development`, `NEXTOP_RUNTIME=true`.
-
-The Next server runs in dev mode (`dev: true`, `dir: cwd`) — HMR and fast refresh work.
-
-### `nextop build`
-1. Compiles the Electron layer (`tsc`) + copies assets.
-2. `next build` (production `.next` output).
-3. `electron-builder` → distributable package in `release/`.
-
-**Packaging notes**
-- `asar: false` — Next.js cannot read its files from inside an asar archive.
-- `electron` lives in `devDependencies` (electron-builder requirement); production `node_modules`
-  (including `next`) ship automatically.
-- `next.config.mjs` sets `images.unoptimized: true` — the read-only package can't write the image
-  optimization cache.
-- On Windows, electron-builder's winCodeSign extraction needs symlink privilege → enable
-  **Developer Mode** or run the terminal as **Administrator**.
-
----
-
-## 6. Main-process setup — `registerNextOP`
-
-Import from the `nextop-app/main` subpath and call it inside `app.whenReady()`, **after** the
-`BrowserWindow` is created and the Next server has started (so the real port is known), and
-**before** `loadURL`.
-
-```ts
-// electron/main.ts
-import { app, BrowserWindow } from "electron"
-import path from "path"
-import { randomBytes } from "crypto"
-import { startNextServer } from "./startNext"
-import { registerNextOP } from "nextop-app/main"
-
-const preloadPath = path.join(__dirname, "preload.js")
-const iconPath = path.join(__dirname, "assets", "favicon.ico")
-const serverToken = randomBytes(32).toString("hex")
-
-let mainWindow: BrowserWindow | null = null
-
-app.whenReady().then(async () => {
-  mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    show: false,
-    backgroundColor: "#0a0a0a",
-    icon: iconPath,
-    webPreferences: {
-      preload: preloadPath,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
-  })
-
-  mainWindow.once("ready-to-show", () => mainWindow?.show())
-
-  const dev = !app.isPackaged
-  const nextServer = await startNextServer(dev ? process.cwd() : app.getAppPath(), dev, { token: serverToken })
-  const appOrigin = `http://127.0.0.1:${nextServer.port}`
-
-  registerNextOP(mainWindow, {
-    appOrigin,
-    serverToken,
-    preload: preloadPath,
-    icon: iconPath,
-    fs:    { mode: "allowed", allowedRoots: [app.getPath("userData")] },
-    shell: { mode: "none", allowedCommands: [], requireConsent: true },
-  })
-
-  await mainWindow.loadURL(appOrigin)
-})
-```
-
-### Signature
-
-```ts
-function registerNextOP(mainWindow: BrowserWindow | null, options?: NextOPOptions): NextOPHandle
-type NextOPHandle = { dispose(): void }
-```
-
-It registers every `ipcMain` handler the hooks rely on, and attaches navigation guards to the main
-window and to every future `web-contents-created`. Calling it again (e.g. after re-creating the
-main window) first disposes the previous registration, so handlers are never registered twice.
-
-### `NextOPOptions`
-
-```ts
-type NextOPOptions = {
-  appOrigin?: string            // exact origin of the Next server, e.g. "http://127.0.0.1:3000" (strongly recommended)
-  serverToken?: string          // sent as `x-nextop-token` on requests to appOrigin (requires appOrigin)
-  preload?: string              // preload for internal windows (without it they have no window.desktop)
-  icon?: string                 // icon for internal windows + default tray icon
-  externalProtocols?: string[]  // default: ['https:', 'http:', 'mailto:']
-  fs?: {
-    mode?: 'all' | 'allowed' | 'none'   // default: 'allowed'
-    allowedRoots?: string[]             // used when mode === 'allowed'
-  }
-  shell?: {
-    mode?: 'all' | 'allowed' | 'none'   // default: 'none'
-    allowedCommands?: string[]          // used when mode === 'allowed'
-    requireConsent?: boolean            // default: true
-  }
-}
-```
-
-See [§10 Security model](#10-security-model) for the full semantics.
-
----
-
-## 7. Hooks API
+## 11. Hooks API
 
 All hooks are imported from the package root: `import { useFs, useWindow, ... } from 'nextop-app'`.
 Every hook is safe to call during SSR / on the web — it no-ops or returns `null` when
@@ -411,7 +471,7 @@ Every hook is safe to call during SSR / on the web — it no-ops or returns `nul
 
 ### `useFs()`
 
-Sandboxed file read/write, scoped by the `fs` config in `registerNextOP`.
+Sandboxed file read/write, scoped by `security.fs` in `nextop.config.ts` (§14.4).
 
 ```ts
 const { readFile, writeFile } = useFs()
@@ -430,7 +490,7 @@ const contents = await readFile('notes.txt')
 ```
 
 Path resolution & traversal protection are governed by `fs.mode` / `fs.allowedRoots`
-(see [§10](#10-security-model)). Relative paths resolve against the first `allowedRoot`.
+(see [§14](#14-security-model)). Relative paths resolve against the first `allowedRoot`.
 
 ---
 
@@ -539,7 +599,7 @@ if (result.success) console.log(result.stdout)
 
 **Security:** uses `spawn(command, args, { shell: false })` — arguments are never interpreted by a
 shell, so shell injection is impossible. Whether a command runs at all depends on `shell.mode`,
-`shell.allowedCommands`, and `shell.requireConsent` (see [§10](#10-security-model)). With
+`shell.allowedCommands`, and `shell.requireConsent` (see [§14](#14-security-model)). With
 `requireConsent: true` (default), each call shows a native confirmation dialog.
 
 ---
@@ -573,7 +633,7 @@ if (await store.isAvailable()) {
 ```
 
 > This protects per-user/local secrets at rest. It does **not** make it safe to embed shared/central
-> DB master credentials in app code — see [§10](#10-security-model).
+> DB master credentials in app code — see [§14](#14-security-model).
 
 ---
 
@@ -730,7 +790,7 @@ const { setToolTip, setMenu, onClick } = useTray({ tooltip: 'My App', menu: [...
 |--------------|------|-------|
 | `options.tooltip` | `string` | Initial tooltip. |
 | `options.menu` | `NextopAppMenuItem[]` | Initial context menu (same shape as `useMenu`). |
-| `options.icon` | `string` | Overrides the `icon` passed to `registerNextOP`. |
+| `options.icon` | `string` | Overrides the app icon (`icon` in `nextop.config.ts`). |
 | `setToolTip` | `(tooltip: string) => void` | Update the tooltip after creation. |
 | `setMenu` | `(menu: NextopAppMenuItem[]) => void` | Replace the context menu after creation. |
 | `onClick` | `(callback: () => void) => () => void` | Subscribes to tray icon clicks; returns an unsubscribe function. |
@@ -799,9 +859,23 @@ const theme = await store.getItem('theme')
 
 > For tokens/secrets, use [`useSecureStore`](#usesecurestore) instead — this hook writes plaintext.
 
+### `useDeepLink(callback)`
+
+Calls `callback(url)` once for every deep link of the app's `protocols` — including the URL the
+app was launched with and URLs forwarded from a second instance.
+
+```tsx
+useDeepLink((url) => router.push(new URL(url).pathname))
+```
+
+### `useUpdater()`
+
+`{ status, version, percent, error, check(), install() }` for `autoUpdate` (packaged builds with
+`electron-updater`). `status`: `'disabled' | 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error'`.
+
 ---
 
-## 8. Components
+## 12. Components
 
 ### `<Link>` — `nextop-app/link`
 
@@ -837,7 +911,7 @@ import Link from 'nextop-app/link'
 height, x, y, resizable, frame, transparent, backgroundColor, alwaysOnTop, title, …). The main process
 re-validates it against an allowlist. **`webPreferences` and `icon` are not accepted from the
 renderer**: internal windows always get the secure baseline (`contextIsolation: true`,
-`nodeIntegration: false`, `sandbox: true`), the `preload` and `icon` passed to `registerNextOP`, and
+`nodeIntegration: false`, `sandbox: true`), NextOP's preload and the app icon, and
 may only load URLs on the app's own origin. Relative hrefs (`/settings`) are resolved against the
 current page.
 
@@ -871,168 +945,191 @@ Plus all `HTMLDivElement` attributes.
 </VirtualList>
 ```
 
----
+### `<TitleBar>` — `nextop-app/title-bar`
 
-## 9. Package subpath exports
-
-| Import | Provides |
-|--------|----------|
-| `nextop-app` | All renderer hooks (`useFs`, `useWindow`, `useMenu`, `useNotification`, `useShell`, `useClipboard`, `useSecureStore`, `useSocket`, `useDialog`, `useTray`, `useGlobalShortcut`, `useStore`) and their types. |
-| `nextop-app/main` | `registerNextOP`, `NextOPOptions`, `FsOptions`, `ShellOptions`, `FsAccessMode`, `ShellAccessMode`. Main-process only. |
-| `nextop-app/link` | `<Link>` component + `LinkProps`, `InternalWindowOptions`. |
-| `nextop-app/virtual-list` | `<VirtualList>` component. |
-
-`peerDependencies`: `next ^16.1.0`, `react >=18`, `react-dom >=18`.
+A drag region with minimize / maximize / close buttons for frameless windows
+(`window: { frame: false }`). Props: `title`, `children` (extra content between the title and the
+buttons), `hideControls`, `height` (default 36), `className`, `style`. Interactive children should
+set `-webkit-app-region: no-drag`. On the web it renders the title without window buttons.
 
 ---
 
-## 10. Security model
 
-Both the filesystem and shell layers are **mode-based** with **security-first defaults**.
+## 13. Package subpath exports
 
-### Filesystem — `useFs` (`fs:readFile` / `fs:writeFile`)
+| Import | Provides | Where |
+|--------|----------|-------|
+| `nextop-app` | Renderer hooks (`useFs`, `useWindow`, `useMenu`, `useNotification`, `useShell`, `useClipboard`, `useSecureStore`, `useSocket`, `useDialog`, `useTray`, `useGlobalShortcut`, `useStore`, `useDeepLink`, `useUpdater`) and their types. | renderer |
+| `nextop-app/config` | `defineConfig`, `definePlugin`, config types. | anywhere |
+| `nextop-app/runtime` | `createApp(config)`. | main process |
+| `nextop-app/commands` | `defineCommand`, `CommandContext`, `CommandError`, command types. | anywhere |
+| `nextop-app/commands/client` | `createCommandClient`, `hasDesktopCommands`. | renderer |
+| `nextop-app/server` | `desktop`, `createServerCommandClient`, `getRequestRole`, `isNextOPServer`, `openDatabase`, `parseInput`, `validate`. | Next server |
+| `nextop-app/proxy` | `createProxy`, `buildContentSecurityPolicy`, `CspConfig`. | `proxy.ts` |
+| `nextop-app/main` | `registerNextOP` (1.x / custom main processes), option types, capability constants. | main process |
+| `nextop-app/preload` | The built-in preload (CommonJS). Used by `createApp`. | — |
+| `nextop-app/link` | `<Link>` + `LinkProps`, `InternalWindowOptions`. | renderer |
+| `nextop-app/title-bar` | `<TitleBar>`. | renderer |
+| `nextop-app/virtual-list` | `<VirtualList>`. | renderer |
+| `nextop-app/testing` | `installMockDesktop`. | tests |
 
-| `fs.mode` | Behavior |
+`peerDependencies`: `next ^16.1.0`, `react >=18`, `react-dom >=18`, `electron >=30`.
+
+---
+
+## 14. Security model
+
+Inside a NextOP app, running script in a page is the way to every native API — IPC, commands,
+Server Actions. The layers below make sure a page can only use what its window was granted, and
+that script injection is hard in the first place.
+
+### 14.1 Content Security Policy (`nextop-app/proxy`)
+
+The template's `proxy.ts` (Next 16's middleware) adds a nonce-based CSP to every page:
+
+```ts
+// docs/examples/proxy.ts
+import { createProxy } from 'nextop-app/proxy'
+
+export const proxy = createProxy()
+
+export const config = {
+    matcher: [
+        {
+            source: '/((?!_next/static|_next/image|favicon.ico).*)',
+            missing: [
+                { type: 'header', key: 'next-router-prefetch' },
+                { type: 'header', key: 'purpose', value: 'prefetch' },
+            ],
+        },
+    ],
+}
+```
+
+Policy (production):
+
+```
+default-src 'self'; script-src 'self' 'nonce-<per request>' 'strict-dynamic';
+style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:;
+connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+```
+
+- Dev adds `'unsafe-eval'` (React's dev call stacks) and `ws://127.0.0.1:*` / `ws://localhost:*` (HMR).
+- Next puts the nonce on its own scripts. Nonces only reach **dynamically rendered** pages, so the
+  template's root layout calls `await connection()`. A statically prerendered page would have its
+  scripts blocked. Read the nonce in your code with `(await headers()).get('x-nonce')`.
+- `'strict-dynamic'` trusts scripts that already-running trusted scripts create (Next's chunk
+  loading). What it stops is markup injection: inline event handlers, `<script>` in injected HTML,
+  scripts from other origins.
+- Extend per directive in `nextop.config.ts`: `security: { csp: { connectSrc: ['https://api.example.com'] } }`.
+  `csp: false` turns it off. Sources containing `;`, `,` or line breaks are refused.
+
+### 14.2 App origin, IPC sender validation, capabilities
+
+`appOrigin` (`http://127.0.0.1:<port>`) is the single source of trust: a URL is "the app" only if
+scheme, host **and port** match. Every IPC channel rejects messages whose sending frame isn't on the
+origin (an iframe or a foreign page can't drive native APIs), and messages from a window role that
+lacks the channel's capability (§9).
+
+### 14.3 The local server
+
+- Binds **`127.0.0.1` only** (not the LAN).
+- 403 for requests without the per-launch `x-nextop-token` header (other local processes, CSRF
+  from websites in the user's browser) and for a `Host` other than `127.0.0.1:<port>` /
+  `localhost:<port>` (DNS rebinding). WebSocket upgrades (dev HMR) get the Host check.
+- The token and role headers are added with `session.webRequest.onBeforeSendHeaders` on the app's
+  session (Electron allows one such listener per session — don't register another). Page-supplied
+  copies of either header are dropped first.
+- Server Actions act with the calling window's capabilities (§8.2).
+- Server-side code that `fetch`es its own routes over HTTP must send the token too — prefer calling
+  the function directly. Still add user-level auth to Route Handlers that act on behalf of a user.
+
+### 14.4 Filesystem — `useFs` (`fs:readFile` / `fs:writeFile`)
+
+| `security.fs.mode` | Behavior |
 |-----------|----------|
-| `'all'` | Unrestricted — any path (`path.resolve(filePath)`). Use only in trusted apps. |
-| `'allowed'` **(default)** | Every path is confined to `allowedRoots`. `isInsideRoot()` + `path.relative` block traversal (`..`). Relative paths resolve against the first root. Throws if outside all roots. |
+| `'all'` | Unrestricted — any path. Use only in trusted apps. |
+| `'allowed'` **(default)** | Every path is confined to `allowedRoots`; traversal (`..`) is blocked. Relative paths resolve against the first root. |
 | `'none'` | All filesystem access rejected. |
 
-### Shell — `useShell` (`shell-execute`)
+### 14.5 Shell — `useShell` (`shell-execute`)
 
-| `shell.mode` | Behavior |
+| `security.shell.mode` | Behavior |
 |--------------|----------|
-| `'all'` | Any executable. Still `spawn(cmd, args, { shell:false })` → no shell injection. |
+| `'all'` | Any executable. Still `spawn(cmd, args, { shell: false })` → no shell injection. |
 | `'allowed'` | Only executables listed in `allowedCommands`. |
 | `'none'` **(default)** | Shell fully disabled. |
 
-- `requireConsent` (default **true**): every command shows a native Electron confirmation dialog
-  before running. Payload is `{ command, args }`.
+`requireConsent` (default **true**): every command shows a native confirmation dialog first.
 
-### Template defaults (secure out of the box)
+### 14.6 Windows, navigation, external URLs, web permissions
 
-```ts
-registerNextOP(mainWindow, {
-  appOrigin,                 // `http://127.0.0.1:${nextServer.port}`
-  serverToken,               // random per launch, also passed to startNextServer
-  preload: preloadPath,
-  icon: iconPath,
-  fs:    { mode: 'allowed', allowedRoots: [app.getPath('userData')] },
-  shell: { mode: 'none', allowedCommands: [], requireConsent: true },
-})
-```
+- **Internal windows:** the renderer can choose only cosmetic options (size, position, frame,
+  title, …). `webPreferences` from the renderer are ignored, so a page can never open a window with
+  `nodeIntegration`, without `contextIsolation`, or without `sandbox`. URLs must be on the app origin.
+- **Navigation guards:** navigation off the app origin is blocked (external http(s) links open in
+  the system browser); every popup is denied. Guards attach to every `webContents`.
+- **External URLs:** `openExternal`, `<Link isExternal>` and links caught by the guard only open
+  schemes in `externalProtocols` (default `https:`, `http:`, `mailto:`). `file:`, `smb:`,
+  `ms-msdt:` and other OS protocol handlers are refused.
+- **Web permissions:** camera, microphone, geolocation, … are denied unless listed in
+  `security.permissions`, and only granted to the app origin.
+- **Preload allowlist:** the bridge only forwards known NextOP channels, plus user channels under
+  the **`app:`** prefix.
 
-### App origin (exact, port included)
+### 14.7 The packaged app
 
-`appOrigin` is the single source of trust. A URL is "the app" only if its scheme, host **and port**
-equal `appOrigin` — another service on `localhost:<other port>` is not trusted. It is used for:
-
-- **IPC sender validation** — every NextOP channel rejects messages whose `senderFrame` is not on
-  `appOrigin` (an iframe or a foreign page can't drive native APIs).
-- **Navigation guards** — `will-navigate` / `will-redirect` off the origin are blocked.
-- **Internal windows** — `open-internal-window` only opens URLs on the origin.
-
-Without `appOrigin`, NextOP falls back to the old behaviour (any `http://localhost` /
-`http://127.0.0.1` port) and logs a warning.
-
-### Internal windows
-
-The renderer can choose only cosmetic options (size, position, frame, title, …). `webPreferences`
-coming from the renderer are ignored, so a page can never open a window with `nodeIntegration`,
-without `contextIsolation`, or without `sandbox`.
-
-### External URLs
-
-`openExternal`, `<Link isExternal>` and external links caught by the navigation guard only open
-schemes in `externalProtocols` (default `https:`, `http:`, `mailto:`). `file:`, `smb:`, `ms-msdt:`
-and other OS protocol handlers are refused.
-
-### Navigation guards & sandbox
-
-- `sandbox: true` on the main window (template) and on internally opened windows (library).
-- `attachNavigationGuards`: navigation off `appOrigin` is blocked (external http(s) opened in the
-  system browser, subject to `externalProtocols`); `setWindowOpenHandler` denies all popups
-  (intentional internal windows go through the `open-internal-window` IPC channel). Guards attach to
-  the existing `mainWindow.webContents` and to every future `web-contents-created`.
-- **CSP is intentionally not auto-applied** — a strict CSP breaks Next.js (HMR `eval`, inline
-  styles). Treat it as per-app, opt-in.
-
-### Because the Next.js backend runs on the user's machine
-
-A built NextOP app runs a **live Next.js server** — API routes, Route Handlers, Server Components,
-Server Actions, and middleware all execute server-side, in the Electron main process, on the end
-user's machine. Therefore:
-
-- The server binds to **`127.0.0.1` only** (not the LAN). Do not change this.
-- **Never embed central/shared DB credentials** in app code or `.env` — the package ships readable
-  (`asar: false`), so every client would hold the key. Use a remote API with per-user tokens; an
-  embedded local DB (SQLite) for local data is fine.
-- **Local server protection (template).** `startNextServer(dir, dev, { token })` rejects (403) any
-  request without the per-launch `x-nextop-token` header, and any request whose `Host` header isn't
-  `127.0.0.1:<port>` / `localhost:<port>`. `registerNextOP({ serverToken })` makes the app's windows
-  add the header automatically. This blocks other local processes, CSRF from websites in the user's
-  browser, and DNS rebinding. Notes:
-  - Server-side code that `fetch`es its own API over HTTP must send the header too (prefer calling
-    the function directly).
-  - WebSocket upgrades (Next dev HMR) get the Host check, not the token check.
-  - The token header uses `session.webRequest.onBeforeSendHeaders` on the main window's session;
-    Electron allows one such listener per session, so don't register another one.
-  - Still add your own auth to Route Handlers that act on behalf of a user.
-
-### IPC channel allowlist (preload)
-
-`preload.ts` does not forward arbitrary channels. The generic `desktop.ipcRenderer` bridge validates
-every `invoke`/`send`/`on` against an allowlist. User-defined channels are allowed under the
-**`app:`** prefix convention. `on` returns an unsubscribe function (prevents listener leaks).
+- `output: 'standalone'` + `asar: true`: app code and the traced Next server live in `app.asar`.
+- Electron fuses (template `build.electronFuses`): `runAsNode` off, `enableNodeOptionsEnvironmentVariable`
+  off, `enableNodeCliInspectArguments` off, `grantFileProtocolExtraPrivileges` off,
+  `enableCookieEncryption` on, **`onlyLoadAppFromAsar` on**, **`enableEmbeddedAsarIntegrityValidation`
+  on** — a modified `app.asar` refuses to start ("ASAR Integrity Violation"). Requires
+  electron-builder ≥ 26.
+- **Never embed central/shared credentials** (database passwords, API master keys) in app code or
+  `.env`: every user has a copy of the package. Talk to a remote API with per-user tokens; an
+  embedded local database (SQLite) for local data is fine.
 
 ---
 
-## 11. IPC channel reference
+## 15. IPC channel reference
 
-Framework channels handled by `registerNextOP`. (You normally use the hooks, not these directly.)
-User channels should use the `app:` prefix.
+Framework channels (you normally use the hooks, not these directly). User channels use the `app:`
+prefix. The capability column is the group a window role needs (§9).
 
-| Channel | Kind | Used by | Payload → Result |
-|---------|------|---------|------------------|
-| `fs:readFile` | invoke | `useFs.readFile` | `(filePath)` → `string` |
-| `fs:writeFile` | invoke | `useFs.writeFile` | `(filePath, content)` → `true` |
-| `window:minimize` | invoke | `useWindow.minimize` | — |
-| `window:maximize` | invoke | `useWindow.maximize` | toggles maximize |
-| `window:close` | invoke | `useWindow.close` | — |
-| `window:isMaximized` | invoke | `useWindow.isMaximized` | → `boolean` |
-| `set-menu` | send | `useMenu.setMenu` | `(template)` |
-| `open-external` | send | `Link` / `window.nextop.openExternal` | `(url)` |
-| `show-notification` | send | `useNotification` | `({ title, body })` |
-| `shell-execute` | invoke | `useShell.execute` | `({ command, args })` → `ShellResult` |
-| `read-clipboard` | invoke | `useClipboard.readText` | `(type?)` → `string` |
-| `write-clipboard` | send | `useClipboard.writeText` | `({ text, type })` |
-| `secure-store:isAvailable` | invoke | `useSecureStore.isAvailable` | → `boolean` |
-| `secure-store:set` | invoke | `useSecureStore.setItem` | `(key, value)` → `true` |
-| `secure-store:get` | invoke | `useSecureStore.getItem` | `(key)` → `string \| null` |
-| `secure-store:remove` | invoke | `useSecureStore.removeItem` | `(key)` → `true` |
-| `secure-store:has` | invoke | `useSecureStore.hasItem` | `(key)` → `boolean` |
-| `secure-store:clear` | invoke | `useSecureStore.clear` | → `true` |
-| `open-internal-window` | send | `Link target="_blank"` | `(url, options?)` |
-| `dialog:showOpenDialog` | invoke | `useDialog.showOpenDialog` | `(options?)` → `string[] \| null` |
-| `dialog:showSaveDialog` | invoke | `useDialog.showSaveDialog` | `(options?)` → `string \| null` |
-| `tray:create` | invoke | `useTray` | `({ tooltip?, menuTemplate?, icon? })` → `true` |
-| `tray:destroy` | send | `useTray` (unmount) | — |
-| `tray:setToolTip` | send | `useTray.setToolTip` | `(tooltip)` |
-| `tray:setMenu` | send | `useTray.setMenu` | `(menuTemplate)` |
-| `tray:click` | on (main → renderer) | `useTray.onClick` | — |
-| `menu:click` | on (main → renderer) | `useMenu` / `useTray` menu `click` handlers | `(scope: 'app' \| 'tray', clickId)` |
-| `global-shortcut:register` | invoke | `useGlobalShortcut` | `(accelerator)` → `boolean` |
-| `global-shortcut:unregister` | send | `useGlobalShortcut` (unmount) | `(accelerator)` |
-| `global-shortcut:triggered` | on (main → renderer) | `useGlobalShortcut` | `(accelerator)` |
-| `store:get` | invoke | `useStore.getItem` | `(key)` → `T \| null` |
-| `store:set` | invoke | `useStore.setItem` | `(key, value)` → `true` |
-| `store:remove` | invoke | `useStore.removeItem` | `(key)` → `true` |
-| `store:has` | invoke | `useStore.hasItem` | `(key)` → `boolean` |
-| `store:clear` | invoke | `useStore.clear` | → `true` |
+| Channel | Kind | Capability | Used by | Payload → Result |
+|---------|------|------------|---------|------------------|
+| `fs:readFile` | invoke | `fs` | `useFs.readFile` | `(filePath)` → `string` |
+| `fs:writeFile` | invoke | `fs` | `useFs.writeFile` | `(filePath, content)` → `true` |
+| `window:minimize` | invoke | `window` | `useWindow.minimize` | — |
+| `window:maximize` | invoke | `window` | `useWindow.maximize` | toggles maximize |
+| `window:close` | invoke | `window` | `useWindow.close` | — |
+| `window:isMaximized` | invoke | `window` | `useWindow.isMaximized` | → `boolean` |
+| `set-menu` | send | `menu` | `useMenu.setMenu` | `(template)` |
+| `open-external` | send | `external` | `Link` / `window.nextop.openExternal` | `(url)` |
+| `show-notification` | send | `notification` | `useNotification` | `({ title, body })` |
+| `shell-execute` | invoke | `shell` | `useShell.execute` | `({ command, args })` → `ShellResult` |
+| `read-clipboard` | invoke | `clipboard` | `useClipboard.readText` | `(type?)` → `string` |
+| `write-clipboard` | send | `clipboard` | `useClipboard.writeText` | `({ text, type })` |
+| `secure-store:*` | invoke | `secure-store` | `useSecureStore` | `isAvailable`, `set(key, value)`, `get(key)`, `remove(key)`, `has(key)`, `clear()` |
+| `store:*` | invoke | `store` | `useStore` | `get(key)`, `set(key, value)`, `remove(key)`, `has(key)`, `clear()` |
+| `open-internal-window` | send | `internal-window` | `Link target="_blank"` | `(url, options?)` |
+| `dialog:showOpenDialog` | invoke | `dialog` | `useDialog.showOpenDialog` | `(options?)` → `string[] \| null` |
+| `dialog:showSaveDialog` | invoke | `dialog` | `useDialog.showSaveDialog` | `(options?)` → `string \| null` |
+| `tray:create` | invoke | `tray` | `useTray` | `({ tooltip?, menuTemplate?, icon? })` → `true` |
+| `tray:destroy` / `tray:setToolTip` / `tray:setMenu` | send | `tray` | `useTray` | — / `(tooltip)` / `(menuTemplate)` |
+| `global-shortcut:register` | invoke | `shortcut` | `useGlobalShortcut` | `(accelerator)` → `boolean` |
+| `global-shortcut:unregister` | send | `shortcut` | `useGlobalShortcut` (unmount) | `(accelerator)` |
+| `nextop:command` | invoke | `commands` | command client | `(name, input, callId \| null)` → result |
+| `deep-link:getPending` | invoke | `deep-link` | `useDeepLink` | → `string[]` |
+| `updater:getState` / `updater:check` / `updater:install` | invoke | `updater` | `useUpdater` | → state / — / — |
+
+Main → renderer events: `menu:click` `(scope, clickId)`, `tray:click`, `global-shortcut:triggered`
+`(accelerator)`, `nextop:command-event` `(callId, event)`, `deep-link:open` `(url)`,
+`updater:event` `(state)`.
 
 ---
 
-## 12. `window.desktop` typing
+## 16. `window.desktop` typing
 
 Importing anything from `nextop-app` (or `nextop-app/link`) brings these global typings into scope
 (source: `src/types.ts`, exported as `NextopDesktopApi`, `NextopIpcRenderer`, `NextopBridge`):
@@ -1062,32 +1159,129 @@ interface Window {
 }
 ```
 
-`desktop` is optional: always use `window.desktop?.…`. If you add a hook that needs a new channel,
-extend the allowlist in `preload.ts` (§10).
+`desktop` is optional: always use `window.desktop?.…`. A framework feature that needs a new channel
+adds it to the allowlists in `packages/nextop-app/src/preload/index.ts` and maps it in
+`capabilityForChannel` (`src/main/capabilities.ts`).
 
 ---
 
-## 13. FAQ / gotchas
+## 17. Distribution
 
-- **Why is the bundle/runtime heavy?** Because a real Next.js server runs in-process — that's the
-  feature, not a leak. You trade size for full Next.js fidelity.
-- **Can I use API routes / Server Actions?** Yes — they run on the in-process server bound to
-  `127.0.0.1`. Add your own auth to anything sensitive.
-- **Does `next/image` work?** Yes, with `images.unoptimized: true` (set in the template) because the
-  packaged app is read-only.
+- **`next.config.mjs`:** `output: 'standalone'` (the packaged app ships `.next/standalone`) and
+  `images.unoptimized: true` (the packaged app is read-only, no image cache).
+- **`package.json → build`** (electron-builder ≥ 26): `asar: true`; `files` = `dist/**`,
+  `electron/assets/**`, `.next/standalone/**`, `package.json`, and excludes Next/React from the
+  top-level `node_modules` (the standalone server has its own traced copy); the fuses of §14.7;
+  Windows (NSIS), macOS (dmg + zip, hardened runtime) and Linux (AppImage) targets; a GitHub
+  `publish` target for auto-update.
+- **Size:** the template packages to about 355 MB unpacked on Windows (Electron itself is most of
+  it); `app.asar` is ~30 MB. `nextop build` prints the numbers and the change since the last build.
+- **Release workflow:** `.github/workflows/release.yml` (in the template) builds all three
+  platforms on a `v*` tag and signs / notarizes when the `CSC_*` / `APPLE_*` secrets are set.
+- Apps that keep `asar: false` and no standalone output still work (the server falls back to
+  `next({ dir })` from the app's `node_modules`), but can't use the asar fuses.
+
+---
+
+## 18. FAQ / gotchas
+
+- **Why is the runtime heavy?** A real Next.js server runs next to Chromium — that's the feature,
+  not a leak. You trade size for full Next.js fidelity. Standalone output keeps the package lean.
+- **A page's scripts are blocked by the CSP.** The page was prerendered statically, so it has no
+  nonce. Keep `await connection()` in the root layout (template default) or render that route
+  dynamically.
+- **A third-party script / API is blocked.** Add its origin to `security.csp` (`scriptSrc`,
+  `connectSrc`, …).
+- **A Server Action fails with "lacks the … capability".** It ran on behalf of a window without
+  that capability (§8.2). Grant it in `security.capabilities`, call it from the main window, or set
+  `serverCallerRole: 'trusted'`.
+- **Does `next/image` work?** Yes, with `images.unoptimized: true` (template default).
 - **My custom title-bar buttons show on the web build.** Gate them behind `useWindow().isAvailable`.
-- **`useShell` does nothing.** It's `mode: 'none'` by default. Set `shell.mode` to `'allowed'` (+
-  `allowedCommands`) or `'all'` in `registerNextOP`.
+- **`useShell` does nothing.** It's `mode: 'none'` by default. Set `security.shell.mode` to
+  `'allowed'` (+ `allowedCommands`) or `'all'`.
 - **`useSecureStore.setItem` throws.** OS encryption isn't available (e.g. no Linux keyring). Check
   `isAvailable()` first.
 - **Windows packaging fails on symlink/winCodeSign.** Enable Developer Mode or run the terminal as
   Administrator.
-- **`useDialog`'s `showOpenDialog`/`showSaveDialog` resolve `null`.** The user cancelled — this is
-  not an error, just check for `null` before using the result.
-- **`useGlobalShortcut`'s `isRegistered` stays `false`.** The accelerator is already reserved by the
-  OS or another app; `globalShortcut.register` returned `false`. Pick a different accelerator.
-- **`useTray` throws "No tray icon".** It uses the `icon` passed to `registerNextOP` (the template
-  passes `electron/assets/favicon.ico`); pass `options.icon` with an absolute path to override.
-- **`useStore` vs `useSecureStore`.** `useStore` never encrypts (plaintext JSON on disk) — use it for
-  settings/preferences, not tokens or secrets.
+- **`useDialog` resolves `null`.** The user cancelled — check for `null`.
+- **`useGlobalShortcut`'s `isRegistered` stays `false`.** The accelerator is reserved by the OS or
+  another app. Pick a different one.
+- **`useTray` throws "No tray icon".** It uses the config's `icon`; pass `options.icon` with an
+  absolute path to override.
+- **`useStore` vs `useSecureStore`.** `useStore` never encrypts (plaintext JSON) — settings, not secrets.
+
+---
+
+## 19. Legacy / 1.x: manual setup with `registerNextOP`
+
+1.x apps own their Electron layer: `electron/main.ts` creates the window, starts the Next server
+in the main process (the template's old `electron/startNext.ts`), and calls `registerNextOP` from
+`nextop-app/main`. This still works in 2.x (and is the way to embed NextOP in a custom main
+process), but the app then has to provide what `createApp` does: its own preload, server process,
+token, roles, splash, updater. New apps should use `nextop.config.ts`; see [MIGRATION.md](MIGRATION.md).
+
+```ts
+// electron/main.ts (1.x layout)
+import { app, BrowserWindow } from "electron"
+import path from "path"
+import { randomBytes } from "crypto"
+import { startNextServer } from "./startNext"   // the 1.x template's server starter
+import { registerNextOP } from "nextop-app/main"
+
+const preloadPath = path.join(__dirname, "preload.js")
+const iconPath = path.join(__dirname, "assets", "favicon.ico")
+const serverToken = randomBytes(32).toString("hex")
+
+app.whenReady().then(async () => {
+  const mainWindow = new BrowserWindow({
+    width: 1200, height: 800, show: false, icon: iconPath,
+    webPreferences: { preload: preloadPath, contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  mainWindow.once("ready-to-show", () => mainWindow.show())
+
+  const dev = !app.isPackaged
+  const nextServer = await startNextServer(dev ? process.cwd() : app.getAppPath(), dev, { token: serverToken })
+  const appOrigin = `http://127.0.0.1:${nextServer.port}`
+
+  registerNextOP(mainWindow, {
+    appOrigin,
+    serverToken,
+    preload: preloadPath,
+    icon: iconPath,
+    fs:    { mode: "allowed", allowedRoots: [app.getPath("userData")] },
+    shell: { mode: "none", allowedCommands: [], requireConsent: true },
+  })
+
+  await mainWindow.loadURL(appOrigin)
+})
 ```
+
+```ts
+function registerNextOP(mainWindow: BrowserWindow | null, options?: NextOPOptions): NextOPHandle
+type NextOPHandle = { dispose(): void }
+
+type NextOPOptions = {
+  appOrigin?: string            // exact origin of the Next server (strongly recommended)
+  serverToken?: string          // sent as x-nextop-token on requests to appOrigin (requires appOrigin)
+  roleKey?: string              // signs x-nextop-role on requests (requires serverToken) — 2.1
+  preload?: string              // preload for internal windows (without it they have no window.desktop)
+  icon?: string                 // icon for internal windows + default tray icon
+  externalProtocols?: string[]  // default: ['https:', 'http:', 'mailto:']
+  fs?: { mode?: 'all' | 'allowed' | 'none', allowedRoots?: string[] }   // default 'allowed'
+  shell?: { mode?: 'all' | 'allowed' | 'none', allowedCommands?: string[], requireConsent?: boolean }  // default 'none', consent true
+  capabilities?: CapabilityConfig   // omit to allow everything (1.x behaviour)
+  permissions?: string[]            // default ['clipboard-sanitized-write', 'fullscreen']
+  commands?: CommandRegistry
+  getWindowRole?: (contents: WebContents) => WindowRole
+  extend?: (api: NextOPExtensionApi) => void
+}
+```
+
+`registerNextOP` registers every `ipcMain` handler the hooks rely on and attaches navigation
+guards to the main window and every future `web-contents-created`. Calling it again first disposes
+the previous registration, so handlers are never registered twice. Without `appOrigin` it falls
+back to trusting any `http://localhost` / `http://127.0.0.1` port and logs a warning.
+
+In the 1.x layout the Next server runs **in the main process**: a slow render blocks window
+management and IPC, and a server crash takes the app down. Server Actions there are trusted code
+with no window roles.

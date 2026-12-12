@@ -1,7 +1,7 @@
 {
   "name": "nextop-app",
-  "version": "2.0.0",
-  "description": "The fullstack React framework for the desktop â€” a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
+  "version": "2.1.0",
+  "description": "The fullstack React framework for the desktop — a live Next.js server inside an Electron shell. Hooks, secure IPC, and the nextop CLI.",
   "keywords": [
     "nextjs",
     "electron",
@@ -64,6 +64,10 @@
       "types": "./dist/server/index.d.ts",
       "import": "./dist/server/index.js"
     },
+    "./proxy": {
+      "types": "./dist/proxy/index.d.ts",
+      "import": "./dist/proxy/index.js"
+    },
     "./link": {
       "types": "./dist/link/index.d.ts",
       "import": "./dist/link/index.js"
@@ -105,7 +109,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "electron": "^39.8.10",
-    "next": "^16.3.1",
+    "next": "^16.5.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.9.3"

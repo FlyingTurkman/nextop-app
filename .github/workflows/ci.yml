@@ -4,6 +4,10 @@ on:
   push:
     branches: [main, "v*"]
   pull_request:
+  workflow_dispatch:
+  # Weekly run of the packaged-app tests, so dependency drift (Electron, Next, electron-builder) shows up.
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   nextop-app:
@@ -44,13 +48,13 @@ jobs:
 
   # Scaffolds the template with the freshly packed library, starts the real app (Electron + Next
   # in a utility process) and drives it over the DevTools protocol: commands, Server Action
-  # bridge, capabilities, server token, navigation guards, …
+  # bridge and roles, capabilities, CSP, server token, navigation guards, …
   e2e:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -60,11 +64,55 @@ jobs:
         working-directory: packages/nextop-app
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-      - name: e2e (Windows)
-        if: runner.os == 'Windows'
+      - name: e2e (Windows / macOS)
+        if: runner.os != 'Linux'
         run: node e2e/run.mjs
       - name: e2e (Linux, virtual display)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb libgbm1 libnss3 libasound2t64
           xvfb-run --auto-servernum node e2e/run.mjs
+
+  # Same checks against the packaged app (nextop build --dir): standalone Next server inside
+  # app.asar with the asar integrity fuses on. Slower, so not on pull requests.
+  e2e-packaged:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: packages/nextop-app
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      - name: packaged e2e (Windows / macOS)
+        if: runner.os != 'Linux'
+        run: node e2e/run.mjs --packaged
+      - name: packaged e2e (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb libgbm1 libnss3 libasound2t64
+          xvfb-run --auto-servernum node e2e/run.mjs --packaged
+
+  # The code samples in docs/examples must compile against the current library.
+  docs-examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: packages/nextop-app
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      - run: npm ci && npx tsc -p tsconfig.json
+        working-directory: docs/examples
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"

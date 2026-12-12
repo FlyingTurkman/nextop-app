@@ -115,13 +115,33 @@ const action = await main.evaluate(`(async () => {
 })()`)
 check('Server Action calls a main-process command + desktop.app.getVersion', typeof action.value === 'string' && /Hello, Grace.*via Server Action.*app v/.test(action.value), (action.value ?? action.error ?? '').trim())
 
+// ── Content Security Policy (template proxy.ts) ──
+const csp = await main.evaluate(`fetch(location.href).then((r) => r.headers.get('content-security-policy'))`)
+check('pages are served with a nonce-based CSP', typeof csp.value === 'string' && /script-src [^;]*'nonce-[^']+'[^;]*'strict-dynamic'/.test(csp.value), String(csp.value ?? csp.error).slice(0, 90))
+const nonced = await main.evaluate(`[...document.scripts].filter((s) => !s.src && s.textContent.trim()).map((s) => !!s.nonce)`)
+check('every inline script Next renders carries the nonce', Array.isArray(nonced.value) && nonced.value.length > 0 && nonced.value.every(Boolean), JSON.stringify(nonced.value ?? nonced.error))
+// HTML injection (the XSS path: innerHTML, injected markup) — 'strict-dynamic' trusts scripts that
+// already-running code creates, so the meaningful test is markup that tries to run script.
+const injected = await main.evaluate(`(async () => {
+  const violations = []
+  document.addEventListener('securitypolicyviolation', (e) => violations.push(e.violatedDirective))
+  window.__nextopInjected = false
+  const box = document.createElement('div')
+  box.innerHTML = '<img src="data:," onerror="window.__nextopInjected = true">'
+  document.body.appendChild(box)
+  await new Promise((r) => setTimeout(r, 500))
+  box.remove()
+  return { ran: window.__nextopInjected, violations }
+})()`)
+check('CSP blocks script injected as HTML', injected.value?.ran === false && injected.value.violations.length > 0, JSON.stringify(injected.value ?? injected.error))
+
 // ── Navigation guard + internal window capabilities ──
 const nav = await main.evaluate(`(async () => { location.href = 'https://nextopapp.vercel.app/'; await new Promise((r) => setTimeout(r, 1500)); return location.origin })()`)
 check('navigation to a foreign origin is blocked', nav.value === origin, String(nav.value ?? nav.error))
 
 await main.evaluate(`window.desktop.ipcRenderer.send('open-internal-window', 'https://attacker.example/', { webPreferences: { nodeIntegration: true } })`)
-await main.evaluate(`window.desktop.ipcRenderer.send('open-internal-window', '/', { width: 500, height: 400, webPreferences: { nodeIntegration: true, sandbox: false } })`)
-await sleep(5000)
+await main.evaluate(`window.desktop.ipcRenderer.send('open-internal-window', '/demo', { width: 500, height: 400, webPreferences: { nodeIntegration: true, sandbox: false } })`)
+await sleep(8000)
 const targets = await (await fetch(`${CDP}/json/list`)).json()
 check('internal window to a foreign URL was refused', !targets.some((t) => t.url.includes('attacker.example')))
 const internalTargets = targets.filter((t) => t.type === 'page' && t.url.startsWith(origin) && t.id !== undefined)
@@ -137,12 +157,34 @@ for (const t of internalTargets) {
       try { await window.desktop.ipcRenderer.invoke('read-clipboard', 'clipboard'); r.clipboard = 'allowed' } catch (e) { r.clipboard = 'denied' }
       return r
     })()`)
-    allPages.push(caps.value)
+    allPages.push({ ...caps.value, id: t.id })
     c.ws.close()
 }
 const internal = allPages.find((p) => p?.fs === 'denied')
 check('internal window: no Node even though the renderer asked for nodeIntegration', allPages.every((p) => p?.require === 'undefined'))
-check('internal window: fs denied, clipboard allowed (capabilities)', !!internal && internal.clipboard === 'allowed', JSON.stringify(allPages))
+check('internal window: fs denied, clipboard allowed (capabilities)', !!internal && internal.clipboard === 'allowed', JSON.stringify(allPages.map(({ id, ...rest }) => rest)))
+
+// ── Server Actions act with the calling window's capabilities (security.serverCallerRole) ──
+if (internal) {
+    const c = await connect((x) => x.id === internal.id)
+    const roleAction = await c.evaluate(`(async () => {
+      const form = document.querySelector('form')
+      if (!form) return 'no form'
+      form.requestSubmit()
+      for (let i = 0; i < 60; i++) {
+        const text = document.querySelector('[data-testid=output]')?.textContent ?? ''
+        if (text.includes('serverGreet')) return text
+        await new Promise((r) => setTimeout(r, 500))
+      }
+      return 'timeout'
+    })()`)
+    c.ws.close()
+    check('internal window: Server Action cannot reach a command it lacks the capability for',
+        typeof roleAction.value === 'string' && /✖.*internal window lacks the "commands" capability/.test(roleAction.value),
+        (roleAction.value ?? roleAction.error ?? '').trim())
+} else {
+    check('internal window: Server Action cannot reach a command it lacks the capability for', false, 'no internal window')
+}
 
 main.ws.close()
 const failed = results.filter((r) => !r).length

@@ -113,6 +113,9 @@ export async function save(form: FormData) {
 }
 ```
 
+Server Actions act with the capabilities of the window that called them: an internal window that
+can't call `saveNote` directly can't reach it through a Server Action either.
+
 **Where does code run?**
 
 | Work | Where | How |
@@ -130,10 +133,13 @@ Electron main process (nextop-app/runtime)
  ├─ registerNextOP: IPC handlers, exact-origin + capability checks, commands, web permissions
  ├─ BrowserWindow(s) ── preload (nextop-app/preload, sandboxed) ── window.desktop
  └─ utilityProcess ── Next.js server on 127.0.0.1:<port>
-       · per-launch token header + Host check on every request
+       · per-launch token + HMAC-signed window role on every request, Host check
+       · Content Security Policy with a per-request nonce (proxy.ts)
        · restarted automatically if it crashes
-       · RPC back to main: desktop.* and commands
+       · RPC back to main: desktop.* and commands, checked against the calling window's role
 ```
+
+Packaged apps ship Next's standalone server inside `app.asar`, with the asar integrity fuses on.
 
 A slow render or Server Action can't freeze menus or window management, because the server runs in
 its own process.
@@ -174,12 +180,17 @@ its own process.
   set `webPreferences`. Popups are denied, and foreign navigation opens in the system browser
   (`https:`, `http:` and `mailto:` only).
 - **Web permissions** (camera, microphone, geolocation…) are denied unless listed.
+- **Content Security Policy.** `proxy.ts` (`nextop-app/proxy`) sends a nonce-based CSP with
+  `'strict-dynamic'` on every page; injected markup can't run script. Extend it with `security.csp`.
 - **Local server.** Bound to `127.0.0.1`. Every request needs the per-launch token and a valid
   `Host` header, which blocks other local processes, CSRF and DNS rebinding.
+- **Server Actions and window roles.** Each request carries the sending window's role, signed by
+  the main process. Desktop calls from Server Actions use that window's capabilities.
 - **fs / shell.** `fs` is confined to `allowedRoots` with traversal protection. `shell` is off by
   default and runs `spawn` without a shell, with a consent dialog.
-- **Packaging.** Electron Fuses are applied: no `RunAsNode`, no `NODE_OPTIONS`, no inspector
-  arguments, encrypted cookies.
+- **Packaging.** Standalone Next server inside `app.asar` (about half the size of shipping
+  `node_modules`). Electron Fuses: no `RunAsNode`, no `NODE_OPTIONS`, no inspector arguments,
+  encrypted cookies, app loaded only from `app.asar`, asar integrity validated at startup.
 
 Report vulnerabilities privately, see
 [SECURITY.md](https://github.com/FlyingTurkman/nextop-app/blob/main/SECURITY.md).

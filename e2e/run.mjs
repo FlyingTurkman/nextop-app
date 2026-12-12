@@ -1,11 +1,13 @@
 // End-to-end test: packs nextop-app, scaffolds the default template into a temp folder, installs
 // it, starts the app (dev mode) with a DevTools port, runs e2e/checks.mjs, then stops everything.
 //
-//   node e2e/run.mjs            (Linux needs a display: xvfb-run node e2e/run.mjs)
+//   node e2e/run.mjs              dev mode (Linux needs a display: xvfb-run node e2e/run.mjs)
+//   node e2e/run.mjs --packaged   nextop build --dir, then the checks against the packaged app
+//                                 (standalone server inside app.asar, asar integrity fuses on)
 //
 // Set NEXTOP_E2E_KEEP=1 to keep the scaffolded app for inspection.
 import { execSync, spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
@@ -15,7 +17,26 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const lib = path.join(repo, 'packages', 'nextop-app')
 const template = path.join(repo, 'packages', 'create-nextop-app', 'templates', 'default')
 const port = 9300 + Math.floor(Math.random() * 500)
-const run = (cmd, cwd) => execSync(cmd, { cwd, stdio: 'inherit' })
+const packaged = process.argv.includes('--packaged')
+const run = (cmd, cwd, env) => execSync(cmd, { cwd, stdio: 'inherit', ...(env ? { env } : {}) })
+
+/** The executable electron-builder --dir produced for this platform. */
+function packagedBinary(app) {
+    const release = path.join(app, 'release')
+    if (process.platform === 'darwin') {
+        const dir = readdirSync(release).find((d) => d.startsWith('mac'))
+        const bundle = dir && readdirSync(path.join(release, dir)).find((d) => d.endsWith('.app'))
+        if (!bundle) throw new Error('No .app bundle in release/')
+        return path.join(release, dir, bundle, 'Contents', 'MacOS', bundle.replace(/\.app$/, ''))
+    }
+    const dir = readdirSync(release).find((d) => d.endsWith('-unpacked'))
+    if (!dir) throw new Error('No *-unpacked folder in release/')
+    const exe = readdirSync(path.join(release, dir)).find((f) =>
+        process.platform === 'win32' ? f.endsWith('.exe') && !/^(elevate|Uninstall)/i.test(f) : f === 'nextop-e2e-app')
+    if (!exe) throw new Error('No app executable in ' + dir)
+    if (!existsSync(path.join(release, dir, 'resources', 'app.asar'))) throw new Error('Packaged app has no app.asar')
+    return path.join(release, dir, exe)
+}
 
 const work = mkdtempSync(path.join(os.tmpdir(), 'nextop-e2e-'))
 const app = path.join(work, 'app')
@@ -52,13 +73,21 @@ try {
     run('npm install --no-audit --no-fund', app)
     run('npx tsc -p electron/tsconfig.json', app)
 
-    console.log('▶ start app')
-    const binary = createRequire(path.join(app, 'package.json'))('electron')
-    const args = ['.', `--remote-debugging-port=${port}`]
+    let binary = createRequire(path.join(app, 'package.json'))('electron')
+    let args = ['.', `--remote-debugging-port=${port}`]
+    if (packaged) {
+        console.log('▶ nextop build --dir')
+        // No signing in CI; macOS would otherwise look for an identity.
+        run('npx nextop build --dir', app, { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false' })
+        binary = packagedBinary(app)
+        args = [`--remote-debugging-port=${port}`]
+    }
+
+    console.log(`▶ start app (${packaged ? 'packaged' : 'dev'})`)
     if (process.platform === 'linux') args.push('--no-sandbox')
     electron = spawn(binary, args, {
         cwd: app,
-        env: { ...process.env, NODE_ENV: 'development' },
+        env: packaged ? { ...process.env } : { ...process.env, NODE_ENV: 'development' },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
     })

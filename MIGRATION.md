@@ -1,4 +1,102 @@
-# Migrating from NextOP 1.x to 2.0
+# Migrating NextOP apps
+
+- [2.0 → 2.1](#20--21): standalone + asar packaging, Content Security Policy, Server Action roles
+- [1.x → 2.0](#1x--20): the Electron layer moves into the framework
+
+## 2.0 → 2.1
+
+Nothing breaks if you only upgrade the package: an app without the steps below keeps its 2.0
+packaging and runs without a CSP. One behaviour change applies right away:
+
+- **Server Actions act with the calling window's capabilities** (`security.serverCallerRole:
+  'inherit'`, the default). If an internal window (`<Link target="_blank">`) submits a Server
+  Action that calls a command or a `desktop.*` API it has no capability for, the call is now
+  rejected. Grant the capability in `security.capabilities.internal`, or set
+  `serverCallerRole: 'trusted'` to keep the 2.0 behaviour.
+
+### Steps
+
+1. **Upgrade**
+
+   ```bash
+   npm i nextop-app@^2.1.0 next@^16.5.1 react@^19.3.1 react-dom@^19.3.1
+   ```
+
+2. **Standalone output** — `next.config.mjs`:
+
+   ```js
+   const nextConfig = {
+       images: { unoptimized: true },
+       allowedDevOrigins: ['127.0.0.1'],
+       output: 'standalone',
+   }
+   ```
+
+3. **asar + fuses** — in `package.json → build`:
+
+   ```json
+   "asar": true,
+   "files": [
+     "dist/**/*",
+     "electron/assets/**/*",
+     ".next/standalone/**/*",
+     "package.json",
+     "!node_modules/{next,@next,react,react-dom,scheduler,sharp,@img,@swc,styled-jsx,caniuse-lite,@emnapi,client-only}{,/**/*}"
+   ],
+   "electronFuses": {
+     "runAsNode": false,
+     "enableCookieEncryption": true,
+     "enableNodeOptionsEnvironmentVariable": false,
+     "enableNodeCliInspectArguments": false,
+     "grantFileProtocolExtraPrivileges": false,
+     "onlyLoadAppFromAsar": true,
+     "enableEmbeddedAsarIntegrityValidation": true
+   }
+   ```
+
+   If your main-process code (`electron/`, commands, plugins) imports one of the excluded
+   packages, remove it from the exclusion. `nextop build` now assembles `.next/standalone` and
+   prints its size next to the full `node_modules` it replaces.
+
+4. **Content Security Policy** — add `proxy.ts` at the project root:
+
+   ```ts
+   import { createProxy } from 'nextop-app/proxy'
+
+   export const proxy = createProxy()
+
+   export const config = {
+       matcher: [{
+           source: '/((?!_next/static|_next/image|favicon.ico).*)',
+           missing: [
+               { type: 'header', key: 'next-router-prefetch' },
+               { type: 'header', key: 'purpose', value: 'prefetch' },
+           ],
+       }],
+   }
+   ```
+
+   and render the root layout dynamically, so every page gets the nonce:
+
+   ```tsx
+   import { connection } from 'next/server'
+
+   export default async function RootLayout({ children }: { children: React.ReactNode }) {
+       await connection()
+       return <html lang="en"><body>{children}</body></html>
+   }
+   ```
+
+   Third-party origins go into `security.csp` (`connectSrc`, `scriptSrc`, `imgSrc`, …).
+
+5. **Return errors from Server Actions** instead of throwing them (production Next hides thrown
+   messages), e.g. `catch (error) { return { ok: false, error: String(error) } }`.
+
+6. Run `npx nextop doctor`: it checks `output: 'standalone'`, `build.asar` and `proxy.ts`.
+
+---
+
+## 1.x → 2.0
 
 2.0 moves the Electron layer into the framework. Your project keeps one config file
 (`nextop.config.ts`) and an optional `electron/commands.ts`. `electron/preload.ts` and
@@ -14,7 +112,7 @@ apps too:
 - `<Link internalOptions>` no longer accepts `webPreferences` or `icon` (this was already the case
   in 1.2).
 
-## Steps
+### Steps
 
 1. **Upgrade the packages**
 
@@ -79,7 +177,7 @@ apps too:
 
 7. Run `npx nextop doctor`, then `npm run dev`.
 
-## API changes at a glance
+### API changes at a glance
 
 | 1.x | 2.0 |
 |---|---|
@@ -92,9 +190,4 @@ apps too:
 | — | `useDeepLink`, `useUpdater`, `<TitleBar>`, `installMockDesktop` |
 | `nextop dev` / `nextop build` | + Electron restart on change, `nextop start`, `nextop doctor`, `nextop add`, `nextop build --win --mac --linux` |
 
-## Why not `asar` / `output: 'standalone'` yet?
-
-Next.js reads its build output with plain `fs` calls, and the server now runs in a utility process.
-Both work unpacked today, which is what 2.0 ships (`asar: false`). Standalone output plus asar is
-planned once it is validated on all three platforms. Fuses that require asar
-(`onlyLoadAppFromAsar`, asar integrity) are therefore left off.
+asar packaging and standalone output arrived in 2.1 — see [2.0 → 2.1](#20--21).

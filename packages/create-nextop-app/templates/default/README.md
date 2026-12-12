@@ -18,6 +18,7 @@ A desktop app built with [NextOP](https://nextopapp.vercel.app): Next.js inside 
 | `nextop.config.ts` | Window, security (fs, shell, capabilities, permissions), deep links, auto-update, commands |
 | `electron/commands.ts` | Typed native commands (run in the Electron main process) |
 | `electron/main.ts` | `createApp(config)`, usually left untouched |
+| `proxy.ts` | Content Security Policy with a per-request nonce (extend it with `security.csp`) |
 | `app/` | Next.js App Router. `app/demo` shows commands, streaming and the Server Action bridge |
 
 ## Calling native code

@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 2.0.x | ✅ |
+| 2.1.x | ✅ |
+| 2.0.x | ✅ security fixes |
 | 1.2.x | ✅ security fixes |
 | < 1.2 | ❌ upgrade to 1.2+ (critical fixes, see CHANGELOG) |
 
@@ -35,9 +36,13 @@ Route Handler), unless NextOP's defaults make them exploitable beyond what the a
 - Windows are sandboxed with context isolation and no Node integration. The renderer can't change
   `webPreferences`.
 - The local Next server accepts only requests carrying the per-launch token and a loopback `Host`.
+  Each request also carries the sending window's role (HMAC-signed by the main process); Server
+  Actions act with that window's capabilities.
+- Pages get a nonce-based Content Security Policy (`proxy.ts`), so injected markup can't run script.
 - Web permissions are denied unless configured. `openExternal` only allows `https:`, `http:` and
   `mailto:` by default.
-- Packaged apps disable the `RunAsNode`, `NODE_OPTIONS` and inspector fuses.
+- Packaged apps disable the `RunAsNode`, `NODE_OPTIONS` and inspector fuses, load only from
+  `app.asar`, and validate the asar's integrity at startup.
 
 App authors: never ship shared secrets (database passwords, API master keys) in the app. A
 desktop app's files and memory are readable by its user.

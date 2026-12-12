@@ -40,6 +40,20 @@ export function isNextOPServer(): boolean {
     return getParentPort() !== null
 }
 
+const REQUEST_CONTEXT_KEY = Symbol.for("nextop.server.requestContext")
+type RequestContextStorage = { getStore: () => { role: string | null } | undefined }
+
+/**
+ * Role of the window whose request is being handled ("main", "internal", or "unknown" for requests
+ * not tied to a window). `null` outside a request (startup code, instrumentation), and on servers
+ * started without role signing. The value comes from a header the main process signs; the server
+ * verifies it before your code runs.
+ */
+export function getRequestRole(): string | null {
+    const storage = (globalThis as unknown as Record<symbol, RequestContextStorage | undefined>)[REQUEST_CONTEXT_KEY]
+    return storage?.getStore()?.role ?? null
+}
+
 function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
     const port = getParentPort()
     if (!port) {
@@ -61,9 +75,11 @@ function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
     }
 
     const id = ++state.nextId
+    // The calling window's role travels with every call; the main process applies its capabilities.
+    const role = getRequestRole()
     return new Promise<T>((resolve, reject) => {
         state.pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
-        port.postMessage({ type: "rpc", id, method, args })
+        port.postMessage({ type: "rpc", id, method, args, role })
     })
 }
 
@@ -104,7 +120,8 @@ export const desktop = {
 
 /**
  * Typed client for the app's commands, usable from Server Actions / Route Handlers.
- * Commands run in the main process with `caller: "server"` (no `emit` streaming).
+ * Commands run in the main process with `caller: "server"` (no `emit` streaming). During a request
+ * they are checked against the capabilities of the window that sent it (`security.serverCallerRole`).
  */
 export function createServerCommandClient<R extends CommandRegistry>(): CommandClient<R> {
     return new Proxy({} as CommandClient<R>, {

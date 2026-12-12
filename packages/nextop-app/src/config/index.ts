@@ -18,8 +18,10 @@
 import type { CommandRegistry } from "../commands/index.js"
 import type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
 import type { RuntimeContext } from "../runtime/types.js"
+import type { CspConfig } from "../proxy/csp.js"
 
 export type { Capability, CapabilityConfig, WindowRole } from "../main/capabilities.js"
+export type { CspConfig } from "../proxy/csp.js"
 export type { RuntimeContext } from "../runtime/types.js"
 
 /** Cosmetic options of the main window. */
@@ -72,6 +74,20 @@ export type SecurityConfig = {
      * dialog, external. Custom capabilities ("notes:write") gate commands that declare them.
      */
     capabilities?: CapabilityConfig
+    /**
+     * Whose capabilities desktop calls from the Next server (Server Actions, Route Handlers) use:
+     * - 'inherit' (default): the window that sent the request. An internal window can't reach a
+     *   command through a Server Action that it couldn't call directly. Requests not tied to a
+     *   window get no capabilities. Calls made outside any request (startup code) are trusted.
+     * - 'trusted': every server call is trusted (2.0 behaviour).
+     */
+    serverCallerRole?: "inherit" | "trusted"
+    /**
+     * Content Security Policy applied by `nextop-app/proxy` (the template's `proxy.ts`): a per-request
+     * nonce + 'strict-dynamic'. Add sources per directive, e.g. `{ connectSrc: ['https://api.example.com'] }`.
+     * `false` turns it off.
+     */
+    csp?: CspConfig | false
 }
 
 export type AutoUpdateConfig = {

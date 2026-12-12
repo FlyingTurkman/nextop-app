@@ -1,6 +1,7 @@
 import { ReactNode } from "react"
 import './global.css'
 import { Metadata } from "next"
+import { connection } from "next/server"
 import { Geist, Geist_Mono } from "next/font/google"
 
 const geistSans = Geist({
@@ -19,11 +20,13 @@ export const metadata: Metadata = {
     icons: 'favicon.ico'
 }
 
-export default function RootLayout({
+export default async function RootLayout({
     children
 }: {
     children: ReactNode
 }) {
+    // The CSP from proxy.ts uses a per-request nonce, which only reaches dynamically rendered pages.
+    await connection()
     return (
         <html lang="en">
             <body className={`${geistSans.variable} ${geistMono.variable} font-sans`}>

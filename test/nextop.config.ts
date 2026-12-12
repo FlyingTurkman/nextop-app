@@ -36,6 +36,12 @@ export default defineConfig({
         },
         // Chromium permissions (camera, microphone, geolocation, …) — denied unless listed.
         permissions: ["clipboard-sanitized-write", "fullscreen"],
+        // Server Actions act with the capabilities of the window that called them.
+        serverCallerRole: "inherit",
+        // Content Security Policy (proxy.ts). Add sources per directive, or `csp: false`.
+        csp: {
+            // connectSrc: ["https://api.example.com"],
+        },
     },
 
     // Typed commands, callable from the renderer and from Server Actions.

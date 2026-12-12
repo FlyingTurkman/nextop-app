@@ -6,6 +6,8 @@ const nextConfig = {
         unoptimized: true
     },
     allowedDevOrigins: ['127.0.0.1'],
+    // Packaged apps ship only the traced server (.next/standalone) inside app.asar.
+    output: 'standalone',
 }
 
 export default nextConfig

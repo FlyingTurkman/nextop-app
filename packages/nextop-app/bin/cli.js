@@ -190,17 +190,49 @@ function dirSize(dir) {
   return total
 }
 
-/** Prints the size of every artifact electron-builder produced. */
-function printSizeReport(root) {
+/** Packages a 2.0 (non-standalone) build shipped as node_modules for the Next server. */
+const NEXT_RUNTIME_PACKAGES = ['next', '@next', 'react', 'react-dom', 'scheduler', 'sharp', '@img', '@swc', 'styled-jsx', 'caniuse-lite', '@emnapi', 'client-only']
+
+/**
+ * `output: 'standalone'` builds: puts `.next/static` and `public` next to the traced server in
+ * `.next/standalone`, which is what the packaged app serves (see runtime/serverProcess).
+ * Returns false when the app doesn't use standalone output.
+ */
+function prepareStandalone(root) {
+  const standalone = path.join(root, '.next', 'standalone')
+  if (!existsSync(path.join(standalone, '.next', 'required-server-files.json'))) return false
+  cpSync(path.join(root, '.next', 'static'), path.join(standalone, '.next', 'static'), { recursive: true })
+  if (existsSync(path.join(root, 'public'))) cpSync(path.join(root, 'public'), path.join(standalone, 'public'), { recursive: true })
+  return true
+}
+
+/** Prints the size of every artifact electron-builder produced, and the change since the last build. */
+function printSizeReport(root, standalone) {
   const release = path.join(root, 'release')
   if (!existsSync(release)) return
+  const historyFile = path.join(release, 'nextop-size.json')
+  const previous = readJson(historyFile) ?? {}
+  const current = {}
+
   console.log('\nBuild output size:')
   for (const entry of readdirSync(release, { withFileTypes: true })) {
     const full = path.join(release, entry.name)
+    if (!entry.isDirectory() && !/\.(exe|dmg|zip|AppImage|deb|rpm|msi|snap|pkg|7z)$/i.test(entry.name)) continue
     const size = entry.isDirectory() ? dirSize(full) : statSync(full).size
-    if (entry.isDirectory() || /\.(exe|dmg|zip|AppImage|deb|rpm|msi|snap|pkg|7z|blockmap)$/i.test(entry.name)) {
-      console.log(`  ${entry.name.padEnd(48)} ${formatBytes(size).padStart(10)}`)
-    }
+    current[entry.name] = size
+    const before = previous[entry.name]
+    const delta = before ? ` (${size <= before ? '-' : '+'}${formatBytes(Math.abs(size - before))} vs last build)` : ''
+    console.log(`  ${entry.name.padEnd(48)} ${formatBytes(size).padStart(10)}${delta}`)
+  }
+  try { writeFileSync(historyFile, JSON.stringify(current, null, 2)) } catch { /* best effort */ }
+
+  if (standalone) {
+    const server = dirSize(path.join(root, '.next', 'standalone'))
+    const modules = NEXT_RUNTIME_PACKAGES
+      .map((name) => path.join(root, 'node_modules', name))
+      .filter((dir) => existsSync(dir))
+      .reduce((sum, dir) => sum + dirSize(dir), 0)
+    console.log(`\n  Next server (standalone): ${formatBytes(server)} instead of ${formatBytes(modules)} of node_modules (2.0 / asar: false)`)
   }
 }
 
@@ -253,6 +285,16 @@ function doctor(root) {
 
   if (pkg.dependencies?.electron) fail('electron is in dependencies — electron-builder requires it in devDependencies')
 
+  const nextConfigFile = ['next.config.mjs', 'next.config.ts', 'next.config.js'].map((f) => path.join(root, f)).find((f) => existsSync(f))
+  const nextConfigText = nextConfigFile ? readFileSync(nextConfigFile, 'utf8') : ''
+  if (/output\s*:\s*['"]standalone['"]/.test(nextConfigText)) ok("next.config: output 'standalone'")
+  else warn("next.config has no output: 'standalone' — packaged apps ship the full node_modules (see MIGRATION.md)")
+  if (pkg.build?.asar === false) warn('build.asar is false — app files are shipped unpacked and the asar integrity fuses can\'t be used')
+  else if (pkg.build) ok('build.asar enabled')
+  if (!existsSync(path.join(root, 'proxy.ts')) && !existsSync(path.join(root, 'middleware.ts'))) {
+    warn('No proxy.ts — the app runs without a Content Security Policy (see nextop-app/proxy)')
+  }
+
   if (process.platform === 'win32') {
     try {
       const out = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock" /v AllowDevelopmentWithoutDevLicense',
@@ -294,6 +336,7 @@ async function run() {
     try {
       compileElectron(root)
       execSync('npx next build', { cwd: root, stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
+      prepareStandalone(root)
     } catch (error) {
       console.error('Build failed.', error?.message ?? '')
       process.exit(1)
@@ -308,10 +351,12 @@ async function run() {
       compileElectron(root)
       log('Building Next.js (next build)…')
       execSync('npx next build', { cwd: root, stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production' } })
+      const standalone = prepareStandalone(root)
+      if (!standalone) log("next.config has no output: 'standalone' — packaging the full node_modules (larger, no asar). See MIGRATION.md.")
       // Extra args go to electron-builder, e.g. `nextop build --win --mac --linux` or `--publish always`.
       log(`Packaging with electron-builder${args.length ? ` (${args.join(' ')})` : ''}…`)
       execSync(['npx', 'electron-builder', ...args].join(' '), { cwd: root, stdio: 'inherit' })
-      printSizeReport(root)
+      printSizeReport(root, standalone)
       log("Build completed. Output: 'release/'.")
     } catch (error) {
       console.error('Build failed.', error?.message ?? error)

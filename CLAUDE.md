@@ -9,7 +9,7 @@ source material for the project's documentation.
 React ecosystem. Goal: combine the Next.js development experience with Electron's native
 capabilities to make desktop app development easy.
 
-Both packages are at `2.0.0` (see `CHANGELOG.md`; upgrading from 1.x: `MIGRATION.md`). The 1.x API
+Both packages are at `2.1.0` (see `CHANGELOG.md`; upgrading: `MIGRATION.md`). The 1.x API
 (`registerNextOP` + app-owned preload/server) still works; 1.2.x gets security fixes only.
 
 ## 2.0 Architecture
@@ -18,7 +18,16 @@ Both packages are at `2.0.0` (see `CHANGELOG.md`; upgrading from 1.x: `MIGRATION
   everything lives in `nextop.config.ts` (`defineConfig` from `nextop-app/config`).
 - **Next server in a `utilityProcess`** (`src/runtime/serverProcess.ts`), not the main process. It binds
   `127.0.0.1`, guards Host + `x-nextop-token` (`src/runtime/requestGuard.ts`, pure) and is restarted
-  on crash (max 3 per 60s, same port, windows reloaded).
+  on crash (max 3 per 60s, same port, windows reloaded). Production serves `.next/standalone`
+  (`output: 'standalone'`, from inside `app.asar`); falls back to `next({ dir })` without it.
+- **Window roles on server requests (2.1):** main signs `x-nextop-role: <role>.<hmac>` (per-launch
+  `roleKey`) in `onBeforeSendHeaders`; the server verifies it (`resolveRequestRole`), runs the request
+  in an `AsyncLocalStorage` (`Symbol.for('nextop.server.requestContext')`), and `nextop-app/server`
+  sends the role with every RPC. `serverRpcMethods` checks `SERVER_METHOD_CAPABILITIES` for that role
+  (`security.serverCallerRole`, default `'inherit'`; `null` role = outside a request = trusted).
+- **CSP (2.1):** `nextop-app/proxy` (`createProxy`, Next 16 proxy) + pure `src/proxy/csp.ts`. Nonce +
+  `'strict-dynamic'`; config reaches the server as env `NEXTOP_CSP`. Needs dynamic rendering (template
+  root layout calls `await connection()`).
 - **Built-in preload** (`src/preload/index.ts`, compiled to CommonJS by `tsconfig.preload.json`,
   because sandboxed preloads can't be ESM). New framework channels go into its allowlists.
 - **Capabilities** (`src/main/capabilities.ts`, pure): each IPC channel maps to a capability
@@ -33,8 +42,10 @@ Both packages are at `2.0.0` (see `CHANGELOG.md`; upgrading from 1.x: `MIGRATION
 - **Tooling:** `nextop dev` (watch + restart), `start`, `build` (electron-builder ^26 with
   `electronFuses`, size report), `doctor`, `add`. `scripts/build.mjs` builds lib + preload.
 - **E2E:** `e2e/run.mjs` packs the lib, scaffolds the template into a temp dir and runs
-  `e2e/checks.mjs` (21 CDP checks, Node built-ins only). CI runs it on Windows and Linux.
-- Deferred: `output: 'standalone'` + `asar: true` (and asar-only fuses), changesets, macOS e2e.
+  `e2e/checks.mjs` (26 CDP checks, Node built-ins only); `--packaged` runs them against
+  `nextop build --dir`. CI: dev e2e on Windows/macOS/Linux, packaged e2e on pushes/weekly.
+- **Docs samples:** `docs/examples/*` are the code blocks of DOCS.md, type-checked in CI (`docs-examples` job).
+- Planned for 2.2: named windows, streaming from server-called commands, SQLite migrations, logging/crash reports.
 
 ## Monorepo Layout
 
@@ -82,6 +93,7 @@ Renderer ↔ main communication:
 - `packages/nextop-app/src/server/index.ts` — server-side `desktop.*`, `createServerCommandClient`, `openDatabase`.
 - `packages/nextop-app/src/preload/index.ts` — built-in preload (CommonJS build) with channel allowlists.
 - `packages/nextop-app/src/config/index.ts` — `defineConfig` / `definePlugin` and the config types.
+- `packages/nextop-app/src/proxy/{index,csp}.ts` — CSP proxy for the app's `proxy.ts` and the pure policy builder.
 - `packages/nextop-app/src/main/index.ts` — `registerNextOP`: main-process IPC handlers, navigation guards, server-token header injection, security configuration (`NextOPOptions`).
 - `packages/nextop-app/src/main/security.ts` — pure (electron-free, unit-tested) helpers: origin checks, external-URL scheme allowlist, internal-window URL/option sanitizing, fs path resolution, menu template hydration.
 - `packages/nextop-app/src/main/jsonStore.ts` — serialized + atomic JSON store used by `useStore` / `useSecureStore`.
@@ -117,17 +129,18 @@ npm run doctor         # nextop doctor → environment / project checks
 ```
 
 ### Production build (`nextop build`)
-`bin/cli.js build`: compile Electron (`tsc`) → copy assets → `next build` → `electron-builder`
-(output in `release/`, extra args pass through, size report at the end). Runtime model: the server
-process runs Next for both modes — dev (`dev=true`, `dir=cwd`) and production (`dev=false`,
-`dir=app.getAppPath()`). electron-builder **^26** is required (`electronFuses`). Packaging uses
-`asar: false` (Next cannot read its files from inside an asar archive); `electron` lives in
-`devDependencies` (electron-builder requirement); production `node_modules` (incl. `next`) ship
-automatically. `next.config.mjs` lives at the **project root** (not `app/`) and sets
-`images.unoptimized` (read-only package can't write the optimization cache).
-NOTE: the packaging step downloads platform binaries and is not verified in CI — validate `nextop
-build` in a real scaffolded app. Validated so far: `next build` + Electron compile + electron
-download + native rebuild succeed. On Windows, electron-builder's winCodeSign extraction needs
+`bin/cli.js build`: compile Electron (`tsc`) → copy assets → `next build` → `prepareStandalone`
+(copies `.next/static` + `public` into `.next/standalone`) → `electron-builder` (output in `release/`,
+extra args pass through, size report incl. delta vs the last build in `release/nextop-size.json`).
+Runtime model: the server process runs Next for both modes — dev (`dev=true`, `dir=cwd`) and
+production (`.next/standalone` inside `app.asar`; the utility process's cwd is the resources dir
+because an asar path can't be a cwd). electron-builder **^26** is required (`electronFuses`, Windows
+asar integrity). Template: `asar: true`, `files` = dist, electron/assets, `.next/standalone`,
+package.json, minus Next/React in the top-level node_modules (the standalone dir has its own);
+`onlyLoadAppFromAsar` + `enableEmbeddedAsarIntegrityValidation` on. `electron` stays in
+`devDependencies`. `next.config.mjs` lives at the **project root** and sets `output: 'standalone'`
+and `images.unoptimized`. Verified: packaged template 355 MB (was 700), 26/26 e2e on the packaged
+exe, a modified app.asar fails with "ASAR Integrity Violation". On Windows, electron-builder's winCodeSign extraction needs
 symlink privilege → enable **Developer Mode** or run the terminal as **Administrator** (not a code
 bug).
 
@@ -146,6 +159,7 @@ file-system and shell layers are **mode-based**, with security-first defaults.
 type NextOPOptions = {
   appOrigin?: string            // exact Next server origin; the single source of trust
   serverToken?: string          // x-nextop-token header on requests to appOrigin (requires appOrigin)
+  roleKey?: string              // signs x-nextop-role (sending window's role) on those requests (2.1)
   preload?: string              // preload for internal windows
   icon?: string                 // internal windows + default tray icon
   externalProtocols?: string[]  // openExternal allowlist; default ['https:', 'http:', 'mailto:']
@@ -188,6 +202,7 @@ these are filled by `createApp` from `nextop.config.ts` (`security.*`), not writ
 - the library preload / `icon` (for internal windows and the tray)
 - `fs: { mode: 'allowed', allowedRoots: ['userData'] }` (Electron path names are resolved)
 - `shell: { mode: 'none' }`, capabilities `main: '*'`, `internal`: window/clipboard/notification/dialog/external
+- `serverCallerRole: 'inherit'`, `csp: {}` (template `proxy.ts` + dynamic root layout)
 
 ### Exact origin & IPC sender validation
 - With `appOrigin`, a URL is trusted only if scheme + host + **port** match exactly. Without it the
@@ -208,8 +223,8 @@ these are filled by `createApp` from `nextop.config.ts` (`security.*`), not writ
   `will-navigate` / `will-redirect` off the app origin are blocked (external http(s) opened in the
   system browser); `setWindowOpenHandler` denies all popups. Guards attach to the existing
   `mainWindow.webContents` and to every future `web-contents-created`.
-- CSP is intentionally **not** auto-applied — a strict CSP breaks Next.js (HMR `eval`, inline styles).
-  Treat it as per-app, opt-in configuration.
+- CSP comes from the app's `proxy.ts` (`nextop-app/proxy`), not from the main process: the nonce has
+  to reach Next's rendering. Dev adds `'unsafe-eval'` + HMR websockets only.
 
 ### Next.js backend runs on the user's machine
 A built NextOP app runs a **live Next.js server** (API routes, route handlers, Server Components,
@@ -217,8 +232,8 @@ Server Actions, middleware all execute server-side, in the server utility proces
 machine). Security implications for app authors:
 - The server binds to **`127.0.0.1` only** (`serverProcess.ts`) — not the LAN. `loadURL` uses `127.0.0.1`
   to match (avoids IPv6/IPv4 mismatch). Do not change this to bind all interfaces.
-- **Never embed central/shared DB credentials** in app code or `.env` — the package ships readable
-  (`asar: false`), so every client would hold the key. Talk to a remote API with per-user tokens
+- **Never embed central/shared DB credentials** in app code or `.env` — every user has a copy of the
+  package (asar is an archive, not encryption), so every client would hold the key. Talk to a remote API with per-user tokens
   instead; an embedded local DB (SQLite) for local data is fine.
 - `requestGuard.ts` rejects requests whose `Host` isn't `127.0.0.1:<port>`/`localhost:<port>`
   (DNS rebinding) and, with `{ token }`, requests without the `x-nextop-token` header (other local
@@ -244,7 +259,7 @@ the `ready` message). After a crash restart it reuses the same port so the origi
 - ✅ FIXED: `useClipboard` now sends the `type` string to `read-clipboard` (was sending a `{ type }` object the handler couldn't read).
 - ✅ FIXED: all window IPC handlers (`minimize`/`maximize`/`close`/`isMaximized`) now live only in `registerNextOP` (library), operating on `BrowserWindow.fromWebContents`. The template's `window.ts` / `registerWindowHandlers` were removed.
 - ✅ FIXED (1.2.0): the findings of the external review in `report.md` (internal-window RCE, preload/icon paths, openExternal schemes, port-less origin check, unauthenticated local server, menu click handlers, `'use client'`, store races, shortcut/tray events to closed windows, double registration, VirtualList, `nextop dev` killing all Electron). See `CHANGELOG.md`.
-- OPEN: packaged size — `output: 'standalone'` + `asar: true` not adopted yet (changes the in-process server model; needs validation in a real `nextop build`). For now `build.files` excludes `.next/cache`, `.next/dev` and sources.
+- ✅ FIXED (2.1.0): packaged size — `output: 'standalone'` + `asar: true` + asar fuses (700 MB → 355 MB).
 
 ## Conventions
 
@@ -254,7 +269,7 @@ the `ready` message). After a crash restart it reuses the same port so the origi
 - Library source lives in `src/` — **do not edit `dist/` by hand**; edit `src/` and run `npm run build`.
 - `npm run build` wipes `dist/` first (clean build) so stale artifacts don't accumulate. Every `dist/`
   file must have a `src/` counterpart; subpath exports in `package.json` (`.`, `./main`, `./runtime`,
-  `./config`, `./commands`, `./commands/client`, `./server`, `./preload`, `./link`, `./title-bar`,
+  `./config`, `./commands`, `./commands/client`, `./server`, `./proxy`, `./preload`, `./link`, `./title-bar`,
   `./virtual-list`, `./testing`) must point at real compiled output.
 - Pure, electron-free logic goes in its own module so `test/*.test.mjs` can cover it.
 - Hooks degrade gracefully to `null`/no-op when `window.desktop` is absent (web compatibility) — keep this pattern.

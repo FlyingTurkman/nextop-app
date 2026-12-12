@@ -13,6 +13,7 @@ import {
     type Capability, type CapabilityConfig, type WindowRole,
 } from "./capabilities.js"
 import { runCommand, type CommandRegistry } from "../commands/index.js"
+import { NEXTOP_ROLE_HEADER, UNKNOWN_ROLE, signRole } from "../runtime/requestGuard.js"
 import {
     DEFAULT_EXTERNAL_PROTOCOLS, hydrateMenuTemplate, isAllowedExternalUrl, isAppUrl,
     isLoopbackHttpUrl, pickRendererWindowOptions, resolveFsPath, resolveInternalWindowUrl, toOrigin,
@@ -20,6 +21,7 @@ import {
 } from "./security.js"
 
 export type { FsAccessMode } from "./security.js"
+export { NEXTOP_ROLE_HEADER, UNKNOWN_ROLE } from "../runtime/requestGuard.js"
 export type { Capability, BuiltinCapability, CapabilityConfig, WindowRole } from "./capabilities.js"
 export { BUILTIN_CAPABILITIES, DEFAULT_CAPABILITIES, DEFAULT_INTERNAL_CAPABILITIES } from "./capabilities.js"
 
@@ -66,6 +68,12 @@ export type NextOPOptions = {
      * Uses `session.webRequest.onBeforeSendHeaders` on the main window's session.
      */
     serverToken?: string
+    /**
+     * Per-launch key for the `x-nextop-role` header (requires `serverToken`). Every request to the
+     * app origin then carries the sending window's role, HMAC-signed with this key, so the server
+     * can run Server Actions with that window's capabilities. Requests without a window get "unknown".
+     */
+    roleKey?: string
     /** Preload script for internal windows (`open-internal-window`). Without it they get no `window.desktop`. */
     preload?: string
     /** Icon for internal windows and the default tray icon. */
@@ -274,10 +282,24 @@ export function registerNextOP(mainWindow: BrowserWindow | null, options: NextOP
             throw new Error('NextOP: `serverToken` requires `appOrigin`.')
         }
         const token = options.serverToken
+        const roleKey = options.roleKey
         const targetSession: Session = mainWindow?.webContents.session ?? electronSession.defaultSession
         targetSession.webRequest.onBeforeSendHeaders((details, callback) => {
             if (isAppUrl(details.url, appOrigin)) {
-                callback({ requestHeaders: { ...details.requestHeaders, [NEXTOP_TOKEN_HEADER]: token } })
+                // Drop any page-supplied copies first (header names are case-insensitive).
+                const requestHeaders: Record<string, string> = {}
+                for (const [name, value] of Object.entries(details.requestHeaders)) {
+                    const lower = name.toLowerCase()
+                    if (lower !== NEXTOP_TOKEN_HEADER && lower !== NEXTOP_ROLE_HEADER) requestHeaders[name] = value
+                }
+                requestHeaders[NEXTOP_TOKEN_HEADER] = token
+                if (roleKey) {
+                    // Always overwritten, so a page can't pick its own role.
+                    const contents = details.webContents
+                    const role = contents && !contents.isDestroyed() ? roleOf(contents) : UNKNOWN_ROLE
+                    requestHeaders[NEXTOP_ROLE_HEADER] = signRole(role, roleKey)
+                }
+                callback({ requestHeaders })
             } else {
                 callback({ requestHeaders: details.requestHeaders })
             }

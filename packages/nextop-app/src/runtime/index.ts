@@ -20,7 +20,7 @@ import { randomBytes } from "crypto"
 import path from "path"
 import { fileURLToPath } from "url"
 import { registerNextOP, type NextOPExtensionApi, type NextOPHandle } from "../main/index.js"
-import { isCapabilityAllowed, type CapabilityConfig, type WindowRole } from "../main/capabilities.js"
+import { isCapabilityAllowed, type Capability, type CapabilityConfig, type WindowRole } from "../main/capabilities.js"
 import { mergeCommandRegistries, runCommand, type CommandRegistry } from "../commands/index.js"
 import type { NextOPConfig, AutoUpdateConfig } from "../config/index.js"
 import type { RuntimeContext } from "./types.js"
@@ -64,7 +64,22 @@ function pipeWithPrefix(stream: NodeJS.ReadableStream | null, prefix: string, ta
     stream.on("end", () => { if (buffer) target.write(`${prefix} ${buffer}\n`) })
 }
 
-type ServerHandle = { process: UtilityProcess, port: number }
+type ServerHandle = { process: UtilityProcess, port: number, standalone: boolean }
+
+/** Capability each server RPC method needs when it runs on behalf of a window (serverCallerRole: 'inherit'). */
+const SERVER_METHOD_CAPABILITIES: Record<string, Capability | null> = {
+    "app.getVersion": null,
+    "app.getPath": null,
+    "clipboard.readText": "clipboard",
+    "clipboard.writeText": "clipboard",
+    "notification.show": "notification",
+    "dialog.showOpenDialog": "dialog",
+    "dialog.showSaveDialog": "dialog",
+    "dialog.showMessageBox": "dialog",
+    "shell.openExternal": "external",
+    "window.focusMain": "window",
+    "command": "commands",
+}
 
 
 export function createApp(config: NextOPConfig): void {
@@ -74,6 +89,9 @@ export function createApp(config: NextOPConfig): void {
     const protocols = config.protocols ?? []
     const icon = config.icon ? path.resolve(projectDir, config.icon) : undefined
     const serverToken = randomBytes(32).toString("hex")
+    // Signs the x-nextop-role header so the server knows which window sent a request.
+    const roleKey = randomBytes(32).toString("hex")
+    const serverCallerRole = config.security?.serverCallerRole ?? "inherit"
 
     // ── Single instance ────────────────────────────────────────────────────────────────────────
     if ((config.singleInstance ?? true) && !app.requestSingleInstanceLock()) {
@@ -204,6 +222,7 @@ export function createApp(config: NextOPConfig): void {
             registration = registerNextOP(win, {
                 appOrigin,
                 serverToken,
+                roleKey,
                 preload: NEXTOP_PRELOAD_PATH,
                 ...(icon ? { icon } : {}),
                 ...(config.security?.externalProtocols ? { externalProtocols: config.security.externalProtocols } : {}),
@@ -234,7 +253,8 @@ export function createApp(config: NextOPConfig): void {
 
         const startServer = (preferredPort: number) => new Promise<ServerHandle>((resolve, reject) => {
             const child = utilityProcess.fork(SERVER_PROCESS_PATH, [], {
-                cwd: projectDir,
+                // A packaged app lives in app.asar, which can't be a working directory.
+                cwd: app.isPackaged ? path.dirname(app.getAppPath()) : projectDir,
                 serviceName: `${appName} Next.js server`,
                 stdio: "pipe",
                 env: {
@@ -242,6 +262,8 @@ export function createApp(config: NextOPConfig): void {
                     NODE_ENV: dev ? "development" : "production",
                     NEXTOP_SERVER: "1",
                     NEXTOP_USER_DATA: userData,
+                    // Read by nextop-app/proxy (security.csp).
+                    NEXTOP_CSP: config.security?.csp === false ? "false" : JSON.stringify(config.security?.csp ?? {}),
                 },
             })
             pipeWithPrefix(child.stdout, "\x1b[35m[next]\x1b[0m", process.stdout)
@@ -251,7 +273,7 @@ export function createApp(config: NextOPConfig): void {
             child.on("message", (message: any) => {
                 if (message?.type === "ready" && !settled) {
                     settled = true
-                    resolve({ process: child, port: message.port })
+                    resolve({ process: child, port: message.port, standalone: message.standalone === true })
                 } else if (message?.type === "error" && !settled) {
                     settled = true
                     reject(new Error(message.message))
@@ -267,7 +289,7 @@ export function createApp(config: NextOPConfig): void {
                 }
                 if (!quitting && server?.process === child) onServerCrash(code)
             })
-            child.postMessage({ type: "start", dir: projectDir, dev, token: serverToken, preferredPort })
+            child.postMessage({ type: "start", dir: projectDir, dev, token: serverToken, roleKey, preferredPort })
         })
 
         const onServerCrash = async (code: number | null) => {
@@ -305,22 +327,37 @@ export function createApp(config: NextOPConfig): void {
             app.quit()
         }
 
-        // RPC from the Next server (nextop-app/server). The server is the app's own trusted code;
-        // it is only reachable with the per-launch token.
-        const handleServerRpc = async (child: UtilityProcess, message: { id: number, method: string, args: unknown[] }) => {
+        // RPC from the Next server (nextop-app/server). The server is the app's own code and only
+        // reachable with the per-launch token; during a request it acts for the window that sent it.
+        const handleServerRpc = async (child: UtilityProcess, message: { id: number, method: string, args: unknown[], role?: unknown }) => {
             const reply = (payload: { ok: boolean, value?: unknown, error?: string }) =>
                 child.postMessage({ type: "rpc-result", id: message.id, ...payload })
             try {
                 const args = Array.isArray(message.args) ? message.args : []
-                const value = await serverRpcMethods(message.method, args)
+                const value = await serverRpcMethods(message.method, args, typeof message.role === "string" ? message.role : null)
                 reply({ ok: true, value })
             } catch (error) {
                 reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
             }
         }
 
-        const serverRpcMethods = async (method: string, args: unknown[]): Promise<unknown> => {
+        /**
+         * Capability check for a server call made during a request from `role`. null = no request
+         * (startup code, instrumentation) → trusted. Unknown roles get nothing.
+         */
+        const serverCallAllowed = (role: string | null, capability: Capability) => {
+            if (serverCallerRole === "trusted" || role === null) return true
+            if (role !== "main" && role !== "internal") return false
+            return isCapabilityAllowed(capabilityConfig, role, capability)
+        }
+
+        const serverRpcMethods = async (method: string, args: unknown[], role: string | null): Promise<unknown> => {
             const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+            const required = SERVER_METHOD_CAPABILITIES[method]
+            if (required === undefined) throw new Error(`Unknown NextOP server method "${method}".`)
+            if (required && !serverCallAllowed(role, required)) {
+                throw new Error(`NextOP: Rejected "${method}" from a Server Action — the ${role} window lacks the "${required}" capability.`)
+            }
             switch (method) {
                 case "app.getVersion": return app.getVersion()
                 case "app.getPath": {
@@ -353,8 +390,8 @@ export function createApp(config: NextOPConfig): void {
                         caller: "server",
                         window: null,
                         emit: () => {},
-                        // The server is trusted app code; per-window capabilities don't apply.
-                        isAllowed: () => true,
+                        // The command's own capability is checked for the requesting window too.
+                        isAllowed: (capability) => serverCallAllowed(role, capability),
                     })
                 default: throw new Error(`Unknown NextOP server method "${method}".`)
             }
@@ -368,7 +405,7 @@ export function createApp(config: NextOPConfig): void {
             return
         }
         appOrigin = `http://127.0.0.1:${server.port}`
-        log(`Next server ready on ${appOrigin} (${dev ? "dev" : "production"}, utility process).`)
+        log(`Next server ready on ${appOrigin} (${dev ? "dev" : server.standalone ? "production, standalone" : "production"}, utility process).`)
         register()
 
         try {
