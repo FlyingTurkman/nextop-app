@@ -35,9 +35,23 @@ Route Handler), unless NextOP's defaults make them exploitable beyond what the a
 - Window roles get API groups through capabilities. Commands can require custom capabilities.
 - Windows are sandboxed with context isolation and no Node integration. The renderer can't change
   `webPreferences`.
-- The local Next server accepts only requests carrying the per-launch token and a loopback `Host`.
-  Each request also carries the sending window's role (HMAC-signed by the main process); Server
-  Actions act with that window's capabilities.
+- The local Next server listens on `127.0.0.1` only and accepts only requests carrying the
+  per-launch token and a loopback `Host`. Opening the app's URL in a browser gets a 403, because a
+  browser never has the token (DNS-rebinding and CSRF attempts fail the same way).
+- WebSocket upgrades (dev HMR) must come with an `Origin` of `http://127.0.0.1:<port>` or
+  `http://localhost:<port>`, so a web page open in the user's browser can't connect to the dev
+  server's socket.
+- Window identity is signed (2.1). For every request to the app origin, the main process sets
+  `x-nextop-role: <role>.<windowId>.<hmac>` with a per-launch key and drops any `x-nextop-role` /
+  `x-nextop-window` header the page tried to send. The server verifies the signature and exposes
+  only the verified role and window id (an unverified header becomes role `unknown`). Server
+  Actions and Route Handlers act with that window's capabilities; dialogs parent to it, and
+  commands called from the server get it as `ctx.window`. If the window's role has changed since
+  the request was signed, the call is rejected.
+- The dev indicator (2.1) exists only under `nextop dev`. Its `nextop:dev:*` IPC channels are
+  registered only in development, are not in the preload's page allowlist (pages can't call
+  them), and its UI is drawn by the preload in a closed shadow root. Packaged and `nextop start`
+  builds have neither the channels nor the UI.
 - Pages get a nonce-based Content Security Policy (`proxy.ts`), so injected markup can't run script.
 - Web permissions are denied unless configured. `openExternal` only allows `https:`, `http:` and
   `mailto:` by default.

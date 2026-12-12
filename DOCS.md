@@ -226,7 +226,7 @@ export default defineConfig({
 | `icon` | `string` | — | Path relative to the project root. |
 | `window` | `{ width, height, minWidth, minHeight, title, backgroundColor, frame, titleBarStyle, autoHideMenuBar, rememberState }` | 1200×800, `rememberState: true` | Main window. |
 | `splash` | `boolean \| { html, width, height }` | on in production | Shown while the Next server starts. §6.1 |
-| `devIndicator` | `boolean \| { position }` | `true` (dev only) | NextOP's badge under `nextop dev`. §6.2 |
+| `devIndicator` | `boolean \| { position, build, buildTarget, devtoolsMode }` | `true` (dev only) | NextOP's badge under `nextop dev`. §6.2 |
 | `singleInstance` | `boolean` | `true` | A second launch focuses the running app (and forwards deep links). |
 | `protocols` | `string[]` | `[]` | Deep-link schemes → `useDeepLink`. |
 | `security.fs` | `{ mode, allowedRoots }` | `allowed`, `['userData']` | Roots: Electron path names (`userData`, `documents`, …) or paths. §14.4 |
@@ -1154,7 +1154,11 @@ lacks the channel's capability (§9).
 - Binds **`127.0.0.1` only** (not the LAN).
 - 403 for requests without the per-launch `x-nextop-token` header (other local processes, CSRF
   from websites in the user's browser) and for a `Host` other than `127.0.0.1:<port>` /
-  `localhost:<port>` (DNS rebinding). WebSocket upgrades (dev HMR) get the Host check.
+  `localhost:<port>` (DNS rebinding). Opening the app's URL in a browser therefore gets a 403
+  page saying the server belongs to a desktop app.
+- WebSocket upgrades (dev HMR) carry no token; they get the Host check and must send an `Origin`
+  of `http://127.0.0.1:<port>` or `http://localhost:<port>`, so a website open in the user's
+  browser can't connect to the dev server's socket.
 - The token and role headers are added with `session.webRequest.onBeforeSendHeaders` on the app's
   session (Electron allows one such listener per session — don't register another). Page-supplied
   copies of either header are dropped first.
@@ -1392,6 +1396,8 @@ type NextOPOptions = {
   commands?: CommandRegistry
   getWindowRole?: (contents: WebContents) => WindowRole
   extend?: (api: NextOPExtensionApi) => void
+  onIpcCall?: (call: IpcCallRecord) => void         // every IPC message on a NextOP channel, allowed or rejected — 2.1
+  onPermissionRequest?: (request: { permission, origin, granted, sender }) => void   // web permission decisions — 2.1
 }
 ```
 
